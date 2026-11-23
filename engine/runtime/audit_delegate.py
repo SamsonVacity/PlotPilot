@@ -573,6 +573,16 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
     # 5. 全书完成检测（用轻量 COUNT 查询替代 list_by_novel，减少 DB 锁持有时间）
     completed_count = host._count_completed_chapters(NovelId(novel.novel_id.value))
     book_done = completed_count >= novel.target_chapters
+    if book_done:
+        # 章数达标 != 全书写完。只有每一卷都至少有一章正文，才算真的收尾；
+        # 否则继续写，让流程自然推进到后面的卷。
+        uncovered = host._count_volumes_without_content(novel.novel_id.value)
+        if uncovered:
+            book_done = False
+            logger.warning(
+                "[%s] 已完成 %s/%s 章，但仍有 %d 个卷没有任何正文，继续写作而不是收尾",
+                novel.novel_id.value, completed_count, novel.target_chapters, uncovered,
+            )
 
     if pause_gate:
         novel.current_stage = NovelStage.PAUSED_FOR_REVIEW

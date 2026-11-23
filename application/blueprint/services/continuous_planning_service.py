@@ -1749,9 +1749,19 @@ class ContinuousPlanningService:
                 "message": f"继续第 {current_act.number} 幕"
             }
 
-    async def create_next_act_auto(self, novel_id: str, current_act_id: str) -> Dict:
-        """自动创建下一幕"""
-        logger.info(f"Creating next act after {current_act_id}")
+    async def create_next_act_auto(
+        self, novel_id: str, current_act_id: str, parent_volume_id: Optional[str] = None
+    ) -> Dict:
+        """自动创建下一幕
+
+        parent_volume_id: 新幕应挂载的卷。跨卷时由调用方（act_planning_delegate）
+        按 rec_acts_per_volume 算好传入；不传则沿用上一幕的父卷，保持旧行为。
+        此前这里硬用 current_act.parent_id，导致整本书的幕全部堆在第一卷。
+        """
+        logger.info(
+            "Creating next act after %s (parent_volume=%s)",
+            current_act_id, parent_volume_id or 'inherit',
+        )
 
         current_act = await self.story_node_repo.get_by_id(current_act_id)
         if not current_act:
@@ -1760,9 +1770,11 @@ class ContinuousPlanningService:
         bible_context = self._get_bible_context(novel_id)
         next_act_info = await self._generate_next_act_info(novel_id, current_act, bible_context)
 
+        # 跨卷时用调用方指定的父卷；否则继承上一幕（单卷书 / 接口直调的旧行为）
+        target_parent_id = parent_volume_id or current_act.parent_id
         next_act = self._create_node_from_data(
             novel_id,
-            current_act.parent_id,
+            target_parent_id,
             NodeType.ACT,
             {
                 "number": current_act.number + 1,
@@ -1845,6 +1857,14 @@ class ContinuousPlanningService:
         volume_number = 0
         act_number = 0
 
+        def _int_or_none(value):
+            """宏观规划给的是 estimated_chapters，可能是字符串/空值，统一成正整数。"""
+            try:
+                iv = int(value)
+            except (TypeError, ValueError):
+                return None
+            return iv if iv > 0 else None
+
         for part_data in structure:
             part_number += 1
             part_data["number"] = part_number
@@ -1859,6 +1879,7 @@ class ContinuousPlanningService:
                 "title": part_data["title"],
                 "description": part_data.get("description", ""),
                 "order_index": order_index,
+                "suggested_chapter_count": _int_or_none(part_data.get("estimated_chapters")),
             })
             order_index += 1
 
@@ -1876,6 +1897,7 @@ class ContinuousPlanningService:
                     "title": volume_data["title"],
                     "description": volume_data.get("description", ""),
                     "order_index": order_index,
+                    "suggested_chapter_count": _int_or_none(volume_data.get("estimated_chapters")),
                 })
                 order_index += 1
 
@@ -1893,6 +1915,7 @@ class ContinuousPlanningService:
                         "title": act_data["title"],
                         "description": act_data.get("description", ""),
                         "order_index": order_index,
+                        "suggested_chapter_count": _int_or_none(act_data.get("estimated_chapters")),
                     })
                     order_index += 1
 

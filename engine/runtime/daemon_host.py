@@ -1165,6 +1165,40 @@ class DaemonHostMixin:
         chapters = self.chapter_repository.list_by_novel(novel_id)
         return sum(1 for c in chapters if c.status == ChapterStatus.COMPLETED)
 
+    def _count_volumes_without_content(self, novel_id: str) -> int:
+        """统计「一个已写章节都没有」的卷数。
+
+        用于全书完结判定。只比章节总数是不够的：幕若全挤在前面的卷里，
+        章数会提前达标，但后面几卷是空壳（2026-11 诗镇山河 / 时空合成师
+        就是这样被判完结的）。
+        """
+        sql = """
+            SELECT COUNT(*) AS cnt FROM story_nodes v
+            WHERE v.novel_id = ?
+              AND v.node_type = 'volume'
+              AND NOT EXISTS (
+                  SELECT 1
+                    FROM story_nodes a
+                    JOIN story_nodes cn
+                         ON cn.parent_id = a.id AND cn.node_type = 'chapter'
+                    JOIN chapters ch
+                         ON ch.novel_id = v.novel_id
+                        AND ch.number = cn.number
+                        AND ch.content IS NOT NULL
+                        AND length(ch.content) > 200
+                   WHERE a.parent_id = v.id AND a.node_type = 'act'
+              )
+        """
+        try:
+            db = self.chapter_repository.db if hasattr(self.chapter_repository, 'db') else None
+            if db is not None:
+                row = db.fetch_one(sql, (novel_id,))
+                return int(row['cnt']) if row else 0
+        except Exception as exc:  # 结构异常时不要误判完结
+            logger.warning("[%s] 卷覆盖检查失败：%s", novel_id, exc)
+            return 0
+        return 0
+
 
     def _publish_audit_event(self, novel_id: str, event_type: str, data: Optional[Dict] = None) -> None:
         """发布审计事件到流式总线

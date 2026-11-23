@@ -213,9 +213,13 @@ async def run_act_planning(host: Any, novel: Novel) -> None:
             try:
                 last_act = act_nodes[-1] if act_nodes else None
                 if last_act:
+                    # 关键：把 _find_parent_volume_for_new_act 算好的父卷真的用起来。
+                    # 以前这个值只用于日志和首幕，第二幕起又继承上一幕的父卷，
+                    # 结果整本书的幕全挂在第一卷。
                     await host.planning_service.create_next_act_auto(
                         novel_id=novel_id,
                         current_act_id=last_act.id,
+                        parent_volume_id=parent_volume.id,
                     )
                 else:
                     logger.info("[%s] 创建首幕", novel.novel_id)
