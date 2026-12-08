@@ -216,6 +216,12 @@ def create_app(app_settings: BackendSettings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    # 写作页首屏要拉 30MB+ JSON（结构树 12.7MB / knowledge 10MB / chapters 4MB），
+    # 不压缩时公网链路上就是一直转圈。只压缩非流式响应，SSE 端点原样透传。
+    from interfaces.api.middleware.selective_gzip import SelectiveGZipMiddleware
+
+    created.add_middleware(SelectiveGZipMiddleware, minimum_size=1024, compresslevel=5)
+
     from interfaces.api.middleware.error_handler import add_error_handlers
 
     add_error_handlers(created)
