@@ -294,3 +294,53 @@ async def test_process_novel_routes_writing_via_run_writing():
     ) as mock_writing:
         await process_novel(host, novel)
         mock_writing.assert_awaited_once_with(host, novel)
+
+
+@pytest.mark.asyncio
+async def test_process_novel_reopens_completed_stage_when_target_unmet():
+    """completed 且目标章数未达成：必须自愈回可推进阶段，而不是静默空转。"""
+    from domain.novel.entities.novel import AutopilotStatus, NovelStage
+
+    host = MagicMock()
+    host._is_still_running.return_value = True
+    host.circuit_breaker = None
+    host._count_completed_chapters.return_value = 2
+    host.story_node_repo.get_by_novel = AsyncMock(
+        return_value=[
+            SimpleNamespace(node_type=SimpleNamespace(value="volume"), number=1),
+            SimpleNamespace(node_type=SimpleNamespace(value="chapter"), number=3),
+        ]
+    )
+    novel = MagicMock()
+    novel.novel_id.value = "n-1"
+    novel.current_stage = NovelStage.COMPLETED
+    novel.target_chapters = 5
+    novel.autopilot_status = AutopilotStatus.RUNNING
+
+    with patch("engine.runtime.writing_delegate.run_writing", new_callable=AsyncMock) as mock_writing:
+        await process_novel(host, novel)
+
+    assert novel.current_stage == NovelStage.WRITING
+    host._save_novel_state.assert_called_with(novel)
+    mock_writing.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_process_novel_keeps_completed_stage_when_target_reached():
+    from domain.novel.entities.novel import AutopilotStatus, NovelStage
+
+    host = MagicMock()
+    host._is_still_running.return_value = True
+    host.circuit_breaker = None
+    host._count_completed_chapters.return_value = 5
+    novel = MagicMock()
+    novel.novel_id.value = "n-1"
+    novel.current_stage = NovelStage.COMPLETED
+    novel.target_chapters = 5
+    novel.autopilot_status = AutopilotStatus.RUNNING
+
+    with patch("engine.runtime.writing_delegate.run_writing", new_callable=AsyncMock) as mock_writing:
+        await process_novel(host, novel)
+
+    assert novel.current_stage == NovelStage.COMPLETED
+    mock_writing.assert_not_awaited()

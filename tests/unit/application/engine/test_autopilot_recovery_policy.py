@@ -13,7 +13,8 @@ class _Db:
             CREATE TABLE novels (
                 id TEXT PRIMARY KEY,
                 current_stage TEXT DEFAULT 'writing',
-                autopilot_status TEXT DEFAULT 'running'
+                autopilot_status TEXT DEFAULT 'running',
+                target_chapters INTEGER DEFAULT 0
             );
             CREATE TABLE chapters (
                 id TEXT PRIMARY KEY,
@@ -315,3 +316,96 @@ def test_recovery_cleanup_cancels_only_retryable_pending_invocations():
     assert statuses["s-retry"] == "cancelled"
     assert statuses["s-review"] == "awaiting_acceptance"
     assert statuses["s-human"] == "awaiting_acceptance"
+
+
+# ── completed 不是终态：目标章数上调后必须能自动续写 ──────────────────────────
+
+def _seed_completed_novel(db, *, target_chapters, completed_numbers):
+    db.execute(
+        "INSERT INTO novels (id, current_stage, autopilot_status, target_chapters) "
+        "VALUES ('novel-1', 'completed', 'stopped', ?)",
+        (target_chapters,),
+    )
+    for number in completed_numbers:
+        db.execute(
+            "INSERT INTO chapters (id, novel_id, number, status) VALUES (?, 'novel-1', ?, 'completed')",
+            (f"c{number}", number),
+        )
+
+
+def test_completed_reopens_writing_when_target_chapters_raised():
+    """目标从 2 章调到 5 章：completed 必须回到 writing，而不是空转。"""
+    db = _Db()
+    _seed_completed_novel(db, target_chapters=5, completed_numbers=[1, 2])
+    db.execute(
+        "INSERT INTO story_nodes (id, novel_id, number, node_type) VALUES ('sn-3', 'novel-1', 3, 'chapter')"
+    )
+
+    decision = AutopilotRecoveryPolicy(db, story_pipeline_writing_enabled=True).decide_on_start("novel-1")
+
+    assert decision.next_stage == "writing"
+    assert decision.chapter_number == 3
+    assert decision.reason == "reopen_completed_below_target"
+    assert decision.clear_stop_signal is True
+    # 上一次中断留下的半章与章前规划必须丢弃，否则会带着脏草稿续写
+    assert decision.discard_transient_generation is True
+
+
+def test_completed_reopens_act_planning_when_next_chapter_has_no_node():
+    """下一章还没规划出章节点：先回幕级规划，不能直接进写作。"""
+    db = _Db()
+    _seed_completed_novel(db, target_chapters=5, completed_numbers=[1, 2])
+    db.execute(
+        "INSERT INTO story_nodes (id, novel_id, number, node_type) VALUES ('sn-v1', 'novel-1', 1, 'volume')"
+    )
+
+    decision = AutopilotRecoveryPolicy(db, story_pipeline_writing_enabled=True).decide_on_start("novel-1")
+
+    assert decision.next_stage == "act_planning"
+    assert decision.reason == "reopen_completed_below_target"
+
+
+def test_completed_reopens_macro_planning_when_structure_missing():
+    db = _Db()
+    _seed_completed_novel(db, target_chapters=5, completed_numbers=[])
+
+    decision = AutopilotRecoveryPolicy(db, story_pipeline_writing_enabled=True).decide_on_start("novel-1")
+
+    assert decision.next_stage == "macro_planning"
+    assert decision.reason == "reopen_completed_below_target"
+
+
+def test_completed_reopens_writing_in_legacy_mode_without_chapter_node():
+    """旧版写作不依赖 story_nodes：只要还有未完成章节就直接续写。"""
+    db = _Db()
+    _seed_completed_novel(db, target_chapters=5, completed_numbers=[1, 2])
+
+    decision = AutopilotRecoveryPolicy(db, story_pipeline_writing_enabled=False).decide_on_start("novel-1")
+
+    assert decision.next_stage == "writing"
+    assert decision.chapter_number == 3
+
+
+def test_completed_stays_completed_when_target_reached():
+    db = _Db()
+    _seed_completed_novel(db, target_chapters=2, completed_numbers=[1, 2])
+
+    decision = AutopilotRecoveryPolicy(db, story_pipeline_writing_enabled=True).decide_on_start("novel-1")
+
+    assert decision.next_stage == "completed"
+    assert decision.reason == "completed"
+    assert decision.clear_stop_signal is False
+
+
+def test_completed_stays_completed_when_target_unknown():
+    """target_chapters 缺失/为 0 时不做臆测，保持原判定。"""
+    db = _Db()
+    db.execute(
+        "INSERT INTO novels (id, current_stage, autopilot_status, target_chapters) "
+        "VALUES ('novel-1', 'completed', 'stopped', 0)"
+    )
+
+    decision = AutopilotRecoveryPolicy(db, story_pipeline_writing_enabled=True).decide_on_start("novel-1")
+
+    assert decision.next_stage == "completed"
+    assert decision.reason == "completed"

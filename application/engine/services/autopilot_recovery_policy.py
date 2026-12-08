@@ -119,6 +119,15 @@ class AutopilotRecoveryPolicy:
             )
 
         if stage == NovelStage.COMPLETED.value:
+            reopened = self._reopen_completed_decision(
+                novel_id,
+                row,
+                pending,
+                for_start=for_start,
+                autopilot_stopped=autopilot_stopped,
+            )
+            if reopened is not None:
+                return reopened
             return AutopilotRecoveryDecision(
                 novel_id=novel_id,
                 next_stage=stage,
@@ -179,6 +188,72 @@ class AutopilotRecoveryPolicy:
             reason="retry_macro_planning",
         )
 
+    def _reopen_completed_decision(
+        self,
+        novel_id: str,
+        row: dict[str, Any],
+        pending: Optional[dict[str, Any]],
+        *,
+        for_start: bool,
+        autopilot_stopped: bool,
+    ) -> Optional[AutopilotRecoveryDecision]:
+        """``completed`` 不是终态：目标章数上调后必须能自动续写。
+
+        ``audit_delegate`` 在 ``已完成章数 >= target_chapters`` 时把阶段写成
+        ``completed`` 并停掉 autopilot。用户随后把 ``target_chapters`` 调大
+        （例如 600 → 2000）时，``completed`` 在状态机里没有任何推进分支，
+        守护进程每轮都会静默空转，表现为“点了启动但什么都不发生”。
+
+        这里用与收尾判定对称的条件（已完成章数 < 目标章数）把阶段拉回可推进
+        状态：下一章已有章节点 → 直接写作；没有章节点 → 先补幕级规划；连宏观
+        结构都没有 → 回宏观规划。回到写作时沿用“被打断章节”的清理语义，
+        丢掉上一次中断留下的半章与章前规划。
+        """
+        target = self._target_chapters(row)
+        if target <= 0:
+            return None
+        completed = self._completed_chapter_count(novel_id)
+        if completed >= target:
+            return None
+        chapter_number = self._current_uncompleted_chapter_number(novel_id)
+        story_pipeline = self._is_story_pipeline_writing_enabled()
+        next_stage = self._reopen_stage_for(novel_id, chapter_number, story_pipeline)
+        in_writing = next_stage == NovelStage.WRITING.value and chapter_number is not None
+        logger.info(
+            "阶段 completed 但目标未达成，重新打开 novel=%s completed=%d target=%d → %s",
+            novel_id,
+            completed,
+            target,
+            next_stage,
+        )
+        return AutopilotRecoveryDecision(
+            novel_id=novel_id,
+            next_stage=next_stage,
+            chapter_number=chapter_number,
+            discard_transient_generation=story_pipeline and in_writing,
+            discard_transient_invocations=story_pipeline and in_writing and for_start and autopilot_stopped,
+            clear_stop_signal=True,
+            clear_pending_invocation=self._is_retryable_pending(pending),
+            story_pipeline_mode=story_pipeline,
+            reason="reopen_completed_below_target",
+        )
+
+    def _reopen_stage_for(
+        self,
+        novel_id: str,
+        next_number: Optional[int],
+        story_pipeline: bool,
+    ) -> str:
+        if next_number is not None:
+            if not story_pipeline:
+                # 旧版写作只需要 chapters 行，不依赖 story_nodes
+                return NovelStage.WRITING.value
+            if self._chapter_node_exists(novel_id, next_number):
+                return NovelStage.WRITING.value
+        if self._macro_structure_exists(novel_id):
+            return NovelStage.ACT_PLANNING.value
+        return NovelStage.MACRO_PLANNING.value
+
     def _retry_stage_after_interrupted_review(self, novel_id: str) -> str:
         latest = self._find_latest_autopilot_invocation(novel_id)
         operation = str((latest or {}).get("operation") or "")
@@ -217,6 +292,36 @@ class AutopilotRecoveryPolicy:
     def _fetch_novel(self, novel_id: str) -> Optional[dict[str, Any]]:
         row = self._get_db().fetch_one("SELECT * FROM novels WHERE id = ?", (novel_id,))
         return dict(row) if row else None
+
+    @staticmethod
+    def _target_chapters(row: dict[str, Any]) -> int:
+        raw = row.get("target_chapters")
+        try:
+            return int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def _completed_chapter_count(self, novel_id: str) -> int:
+        row = self._get_db().fetch_one(
+            "SELECT COUNT(*) AS n FROM chapters WHERE novel_id = ? AND status = 'completed'",
+            (novel_id,),
+        )
+        return int(row["n"]) if row and row.get("n") is not None else 0
+
+    def _chapter_node_exists(self, novel_id: str, chapter_number: int) -> bool:
+        try:
+            row = self._get_db().fetch_one(
+                """
+                SELECT 1 AS present
+                FROM story_nodes
+                WHERE novel_id = ? AND node_type = 'chapter' AND number = ?
+                LIMIT 1
+                """,
+                (novel_id, int(chapter_number)),
+            )
+            return bool(row)
+        except Exception:
+            return False
 
     def _latest_completed_chapter_number(self, novel_id: str) -> Optional[int]:
         row = self._get_db().fetch_one(

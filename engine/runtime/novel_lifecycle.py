@@ -34,6 +34,50 @@ async def _has_persisted_macro_structure(host: Any, novel_id: str) -> bool:
     return any(getattr(getattr(node, "node_type", None), "value", "") == "volume" for node in nodes)
 
 
+async def _reopen_completed_stage(host: Any, novel: Novel) -> str:
+    """``completed`` 阶段的自愈：目标章数未被满足时把阶段拉回可推进状态。
+
+    返回改写后的阶段名；返回空串表示确实已经写完（不需要推进）。
+    ``completed`` 在状态机里没有推进分支，一旦目标章数被调大就会永久空转，
+    因此这里做一次兜底，避免恢复策略失败时守护进程静默打转。
+    """
+    try:
+        target = int(getattr(novel, "target_chapters", 0) or 0)
+    except (TypeError, ValueError):
+        target = 0
+    if target <= 0:
+        return ""
+    try:
+        completed = host._count_completed_chapters(novel.novel_id)
+    except Exception:
+        logger.debug("[%s] 读取已完成章数失败，跳过 completed 自愈", novel.novel_id, exc_info=True)
+        return ""
+    if completed >= target:
+        return ""
+
+    novel_id = novel.novel_id.value
+    if not await _has_persisted_macro_structure(host, novel_id):
+        novel.current_stage = NovelStage.MACRO_PLANNING
+    else:
+        nodes = await host.story_node_repo.get_by_novel(novel_id)
+        has_pending_chapter = any(
+            getattr(getattr(node, "node_type", None), "value", "") == "chapter"
+            and int(getattr(node, "number", 0) or 0) > completed
+            for node in nodes
+        )
+        novel.current_stage = NovelStage.WRITING if has_pending_chapter else NovelStage.ACT_PLANNING
+
+    logger.warning(
+        "[%s] completed 但只写了 %s/%s 章，阶段自愈为 %s",
+        novel.novel_id,
+        completed,
+        target,
+        novel.current_stage.value,
+    )
+    host._save_novel_state(novel)
+    return novel.current_stage.value
+
+
 async def process_novel(host: Any, novel: Novel) -> None:
     """处理单个小说（全流程状态机路由）"""
     try:
@@ -136,6 +180,16 @@ async def process_novel(host: Any, novel: Novel) -> None:
                 host._save_novel_state(novel)
                 return
             logger.debug("[%s] 等待人工审阅", novel.novel_id)
+            return
+        elif novel.current_stage == NovelStage.COMPLETED:
+            # completed 不是终态：目标章数上调后必须能继续写（见 _reopen_completed_stage）
+            reopened_stage = await _reopen_completed_stage(host, novel)
+            if not reopened_stage:
+                logger.debug(
+                    "[%s] 全书已完成（目标 %s 章），本轮无需推进",
+                    novel.novel_id,
+                    getattr(novel, "target_chapters", "?"),
+                )
             return
 
         host._merge_autopilot_status_from_db(novel)
