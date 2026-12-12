@@ -28,6 +28,18 @@ def _active_invocation_state(novel_id: str) -> dict[str, Any]:
     return read_autopilot_shared_state(novel_id)
 
 
+def _terminal_invocation_statuses() -> frozenset[str]:
+    """与 AutopilotRecoveryPolicy 共用同一套「已终止」判定，避免两处逻辑分叉。"""
+    try:
+        from application.engine.services.autopilot_recovery_policy import (
+            TERMINAL_INVOCATION_STATUSES,
+        )
+
+        return frozenset(TERMINAL_INVOCATION_STATUSES)
+    except Exception:
+        return frozenset({"failed", "cancelled"})
+
+
 async def _has_persisted_macro_structure(host: Any, novel_id: str) -> bool:
     """Use the story tree as the source of truth for stage advancement."""
     nodes = await host.story_node_repo.get_by_novel(novel_id)
@@ -162,7 +174,12 @@ async def process_novel(host: Any, novel: Novel) -> None:
         elif novel.current_stage == NovelStage.PAUSED_FOR_REVIEW:
             if getattr(novel, "auto_approve_mode", False):
                 shared = _active_invocation_state(novel.novel_id.value)
-                if shared.get("has_active_invocation"):
+                active_status = str(shared.get("active_invocation_status") or "").strip().lower()
+                # ``failed`` / ``cancelled`` 是已经跑完的状态，不能当成「还在跑」。
+                # 否则守护进程会永远卡在审阅闸门上（2026-12-06 卡 1 天、
+                # 2026-12-12 卡 9 小时）。重试还是跳过由 AutopilotRecoveryPolicy 决定，
+                # 这里只负责不让一次失败的调用被误判成进行中。
+                if shared.get("has_active_invocation") and active_status not in _terminal_invocation_statuses():
                     logger.info(
                         "[%s] 全自动模式：invocation 尚未完成，保持等待 status=%s session=%s",
                         novel.novel_id,

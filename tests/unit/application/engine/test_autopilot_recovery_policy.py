@@ -409,3 +409,136 @@ def test_completed_stays_completed_when_target_unknown():
 
     assert decision.next_stage == "completed"
     assert decision.reason == "completed"
+
+
+# ── 审阅闸门上挂着已终止的 invocation：不能继续空等 ──────────────────────────
+
+def _seed_paused_novel(db, *, chapter_numbers=(1,)):
+    db.execute(
+        "INSERT INTO novels (id, current_stage, autopilot_status) "
+        "VALUES ('novel-1', 'paused_for_review', 'running')"
+    )
+    for number in chapter_numbers:
+        db.execute(
+            "INSERT INTO chapters (id, novel_id, number, status, content) "
+            "VALUES (?, 'novel-1', ?, 'draft', '半章')",
+            (f"c{number}", number),
+        )
+    db.execute(
+        "INSERT INTO story_nodes (id, novel_id, number, node_type) VALUES ('sn-1', 'novel-1', 1, 'chapter')"
+    )
+
+
+def _seed_invocation(db, *, session_id, operation, status, chapter_number, updated_at="2026-12-12 11:23:52"):
+    db.execute(
+        "INSERT INTO ai_invocation_sessions (id, operation, status, context_json, updated_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (
+            session_id,
+            operation,
+            status,
+            json.dumps({"novel_id": "novel-1", "chapter_number": chapter_number}, ensure_ascii=False),
+            updated_at,
+        ),
+    )
+
+
+def test_paused_review_retries_audit_after_failed_invocation():
+    """审计调用超时判 failed 后必须重试审计，而不是刷「保持等待 status=failed」。"""
+    db = _Db()
+    _seed_paused_novel(db)
+    _seed_invocation(db, session_id="s1", operation="autopilot.chapter.audit", status="failed", chapter_number=1)
+
+    decision = AutopilotRecoveryPolicy(db).decide_on_daemon_tick(_Novel("novel-1"))
+
+    assert decision.next_stage == "auditing"
+    assert decision.chapter_number == 1
+    assert decision.reason == "retry_terminal_invocation"
+    assert decision.clear_pending_invocation is True
+
+
+def test_paused_review_retries_writing_after_failed_invocation():
+    db = _Db()
+    _seed_paused_novel(db)
+    _seed_invocation(db, session_id="s1", operation="autopilot.prose.from_script", status="failed", chapter_number=1)
+
+    decision = AutopilotRecoveryPolicy(db).decide_on_daemon_tick(_Novel("novel-1"))
+
+    assert decision.next_stage == "writing"
+    assert decision.reason == "retry_terminal_invocation"
+
+
+def test_paused_review_treats_cancelled_as_terminal():
+    db = _Db()
+    _seed_paused_novel(db)
+    _seed_invocation(db, session_id="s1", operation="autopilot.chapter.audit", status="cancelled", chapter_number=1)
+
+    decision = AutopilotRecoveryPolicy(db).decide_on_daemon_tick(_Novel("novel-1"))
+
+    assert decision.reason == "retry_terminal_invocation"
+
+
+def test_paused_review_skips_chapter_after_retries_exhausted():
+    """同一章同一操作连续失败到上限：跳过该章继续往下写，不能把整本书卡死。"""
+    db = _Db()
+    _seed_paused_novel(db, chapter_numbers=(1, 2))
+    _seed_invocation(db, session_id="s1", operation="autopilot.chapter.audit", status="failed", chapter_number=1)
+    _seed_invocation(
+        db, session_id="s2", operation="autopilot.chapter.audit", status="failed",
+        chapter_number=1, updated_at="2026-12-12 11:28:53",
+    )
+
+    decision = AutopilotRecoveryPolicy(db).decide_on_daemon_tick(_Novel("novel-1"))
+
+    assert decision.reason == "skip_terminal_invocation"
+    assert decision.next_stage == "writing"
+    assert decision.clear_pending_invocation is True
+
+
+def test_paused_review_does_not_rewind_to_stale_failed_chapter():
+    """失败会话挂的章节已经写完：只能按当前进度重开，不能倒回上一章。"""
+    db = _Db()
+    _seed_paused_novel(db, chapter_numbers=(2,))
+    db.execute("UPDATE chapters SET status = 'completed' WHERE number = 1")
+    db.execute(
+        "INSERT INTO story_nodes (id, novel_id, number, node_type) VALUES ('sn-2', 'novel-1', 2, 'chapter')"
+    )
+    _seed_invocation(db, session_id="s1", operation="autopilot.chapter.audit", status="failed", chapter_number=1)
+
+    decision = AutopilotRecoveryPolicy(db).decide_on_daemon_tick(_Novel("novel-1"))
+
+    assert decision.reason == "skip_terminal_invocation"
+    assert decision.chapter_number == 2
+    assert decision.next_stage == "writing"
+
+
+def test_paused_review_waits_when_invocation_is_blocked():
+    """blocked 可能是在等人工作决定，不能当成终态处理。"""
+    db = _Db()
+    _seed_paused_novel(db)
+    _seed_invocation(db, session_id="s1", operation="autopilot.chapter.audit", status="blocked", chapter_number=1)
+
+    decision = AutopilotRecoveryPolicy(db).decide_on_daemon_tick(_Novel("novel-1"))
+
+    assert decision.reason == "paused_for_review_preserved"
+    assert decision.clear_pending_invocation is False
+
+
+def test_paused_review_respects_human_decision_on_failed_invocation():
+    db = _Db()
+    _seed_paused_novel(db)
+    _seed_invocation(db, session_id="s1", operation="autopilot.chapter.audit", status="failed", chapter_number=1)
+    db.execute(
+        "INSERT INTO ai_adoption_decisions (id, session_id, accepted_by) VALUES ('d1', 's1', 'samson')"
+    )
+
+    decision = AutopilotRecoveryPolicy(db).decide_on_daemon_tick(_Novel("novel-1"))
+
+    assert decision.reason == "paused_for_review_preserved"
+
+
+class _Novel:
+    """decide_on_daemon_tick 只从 novel 上取 id，其余一律回库查。"""
+
+    def __init__(self, novel_id: str):
+        self.novel_id = type("_Id", (), {"value": novel_id})()

@@ -1,6 +1,11 @@
 # tests/unit/domain/ai/services/test_llm_service.py
 import pytest
-from domain.ai.services.llm_service import DEFAULT_MAX_OUTPUT_TOKENS, GenerationConfig, GenerationResult
+from domain.ai.services.llm_service import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    MIN_OUTPUT_TOKENS,
+    GenerationConfig,
+    GenerationResult,
+)
 from domain.ai.value_objects.token_usage import TokenUsage
 
 
@@ -15,13 +20,19 @@ class TestGenerationConfig:
             temperature=1.0
         )
         assert config.model == "claude-3-5-sonnet-20241022"
-        assert config.max_tokens == DEFAULT_MAX_OUTPUT_TOKENS
+        # 默认值是上限不是下限：调用方给的 4096 必须原样保留
+        assert config.max_tokens == 4096
         assert config.temperature == 1.0
 
-    def test_generation_config_preserves_values_above_global_floor(self):
+    def test_generation_config_clamps_values_above_default_ceiling(self):
         config = GenerationConfig(max_tokens=DEFAULT_MAX_OUTPUT_TOKENS + 1000)
 
-        assert config.max_tokens == DEFAULT_MAX_OUTPUT_TOKENS + 1000
+        assert config.max_tokens == DEFAULT_MAX_OUTPUT_TOKENS
+
+    def test_generation_config_lifts_values_below_minimum(self):
+        config = GenerationConfig(max_tokens=1)
+
+        assert config.max_tokens == MIN_OUTPUT_TOKENS
 
     def test_generation_config_default_values(self):
         """测试默认值"""

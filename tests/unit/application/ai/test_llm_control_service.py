@@ -79,13 +79,21 @@ def test_initial_config_keeps_ark_default_base_url(monkeypatch):
     assert active.model == "ark-model"
 
 
-def test_profile_lifts_small_max_tokens_to_global_floor():
+def test_profile_keeps_small_max_tokens():
+    """默认值是上限不是下限：4096 不能被抬到 16000。"""
     profile = LLMProfile(id="p", name="Profile", max_tokens=4096)
+
+    assert profile.max_tokens == 4096
+
+
+def test_profile_clamps_oversized_max_tokens():
+    """库里存着的历史 120000 必须被夹回上限。"""
+    profile = LLMProfile(id="p", name="Profile", max_tokens=120000)
 
     assert profile.max_tokens == DEFAULT_MAX_OUTPUT_TOKENS
 
 
-def test_row_to_profile_preserves_max_tokens_above_global_floor():
+def test_row_to_profile_clamps_max_tokens_above_default_ceiling():
     row = {
         "id": "p",
         "name": "Profile",
@@ -106,7 +114,7 @@ def test_row_to_profile_preserves_max_tokens_above_global_floor():
 
     profile = LLMControlService()._row_to_profile(row)
 
-    assert profile.max_tokens == DEFAULT_MAX_OUTPUT_TOKENS + 1000
+    assert profile.max_tokens == DEFAULT_MAX_OUTPUT_TOKENS
 
 
 def _role_config(*, cheap_model: str = "cheap-model") -> LLMControlConfig:

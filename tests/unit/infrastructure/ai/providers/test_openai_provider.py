@@ -85,7 +85,8 @@ class TestOpenAIProviderLegacy:
             call_kwargs = mock_create.call_args.kwargs
             assert call_kwargs["model"] == "gpt-4o"
             assert call_kwargs["temperature"] == 0.7
-            assert call_kwargs["max_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
+            # 默认值只做上限：显式传的 4096 必须原样发给供应商
+            assert call_kwargs["max_tokens"] == 4096
 
     @pytest.mark.anyio
     async def test_generate_accepts_message_content_as_list_of_text_parts(self, provider):
@@ -227,7 +228,8 @@ class TestOpenAIProviderResponses:
             call_kwargs = mock_create.call_args.kwargs
             assert call_kwargs["model"] == "gpt-4o"
             assert call_kwargs["temperature"] == 0.5
-            assert call_kwargs["max_output_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
+            # 默认值只做上限：显式传的 2048 必须原样发给供应商
+            assert call_kwargs["max_output_tokens"] == 2048
 
     @pytest.mark.anyio
     async def test_generate_responses_prefers_sdk_output_text_aggregate(self, provider):

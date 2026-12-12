@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
-from domain.ai.services.llm_service import DEFAULT_MAX_OUTPUT_TOKENS
+from domain.ai.services.llm_service import DEFAULT_MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS
 from infrastructure.ai.llm_environment import LLMEnvironmentSettings
 from infrastructure.persistence.database.connection import get_database
 from infrastructure.ai.url_utils import (
@@ -74,7 +74,9 @@ class LLMProfile(BaseModel):
     def _validate_max_tokens(cls, value: int) -> int:
         if value <= 0:
             raise ValueError('value must be positive')
-        return max(value, DEFAULT_MAX_OUTPUT_TOKENS)
+        # 默认值是上限不是下限：历史数据里存着 120000，必须在这里夹回去，
+        # 否则库里那条旧配置会让所有调用继续索要 12 万输出（见 llm_service 注释）。
+        return min(max(value, MIN_OUTPUT_TOKENS), DEFAULT_MAX_OUTPUT_TOKENS)
 
     @field_validator('timeout_seconds')
     @classmethod

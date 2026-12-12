@@ -69,7 +69,7 @@ async def test_auto_approve_waits_for_active_invocation_instead_of_skipping_stag
         "engine.runtime.novel_lifecycle._active_invocation_state",
         lambda _novel_id: {
             "has_active_invocation": True,
-            "active_invocation_status": "failed",
+            "active_invocation_status": "generating",
             "active_invocation_session_id": "session-1",
         },
     )
@@ -78,6 +78,36 @@ async def test_auto_approve_waits_for_active_invocation_instead_of_skipping_stag
 
     assert novel.current_stage == NovelStage.PAUSED_FOR_REVIEW
     host.story_node_repo.get_by_novel.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auto_approve_does_not_treat_failed_invocation_as_running(monkeypatch):
+    """failed/cancelled 是跑完的状态，不能当成「还在跑」空转到天荒地老。"""
+    from domain.novel.entities.novel import AutopilotStatus, NovelStage
+
+    host = MagicMock()
+    host._is_still_running.return_value = True
+    host.circuit_breaker = None
+    host.story_node_repo.get_by_novel = AsyncMock(return_value=[])
+    novel = MagicMock()
+    novel.novel_id.value = "n-1"
+    novel.current_stage = NovelStage.PAUSED_FOR_REVIEW
+    novel.autopilot_status = AutopilotStatus.RUNNING
+    novel.auto_approve_mode = True
+    monkeypatch.setattr(
+        "engine.runtime.novel_lifecycle._active_invocation_state",
+        lambda _novel_id: {
+            "has_active_invocation": True,
+            "active_invocation_status": "failed",
+            "active_invocation_session_id": "session-1",
+        },
+    )
+
+    await process_novel(host, novel)
+
+    # 没有被「保持等待」挡住，继续走全自动分支（这里因宏观结构未落库回到宏观规划）
+    host.story_node_repo.get_by_novel.assert_awaited()
+    assert novel.current_stage == NovelStage.MACRO_PLANNING
 
 
 @pytest.mark.asyncio

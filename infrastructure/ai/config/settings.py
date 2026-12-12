@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from domain.ai.services.llm_service import DEFAULT_MAX_OUTPUT_TOKENS
+from domain.ai.services.llm_service import DEFAULT_MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS
 from infrastructure.ai.http_timeout import DEFAULT_HTTP_TIMEOUT_SETTINGS, HttpTimeoutSettings
 
 
@@ -42,7 +42,10 @@ class Settings:
 
         if self.default_max_tokens <= 0:
             raise ValueError("Max tokens must be positive")
-        self.default_max_tokens = max(int(self.default_max_tokens), DEFAULT_MAX_OUTPUT_TOKENS)
+        self.default_max_tokens = min(
+            max(int(self.default_max_tokens), MIN_OUTPUT_TOKENS),
+            DEFAULT_MAX_OUTPUT_TOKENS,
+        )
 
         if self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")

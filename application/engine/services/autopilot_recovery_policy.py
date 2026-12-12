@@ -22,6 +22,14 @@ RETRYABLE_STAGES = {
     NovelStage.AUDITING.value,
 }
 
+# invocation 已经跑完且失败的状态。``blocked`` 不算——它可能是在等人工作决定，
+# 贸然清理会把正在排队的会话抹掉。
+TERMINAL_INVOCATION_STATUSES = {"failed", "cancelled"}
+
+# 同一个操作同一个章节连续失败到这个次数就不再重试，跳过它继续往下写，
+# 避免供应商持续超时时把整本书卡死在一个章节上。
+MAX_TERMINAL_RETRIES = 2
+
 
 @dataclass(frozen=True)
 class AutopilotRecoveryDecision:
@@ -107,6 +115,9 @@ class AutopilotRecoveryPolicy:
                     story_pipeline_mode=story_pipeline,
                     reason="discard_interrupted_review_gate",
                 )
+            stuck = self._retry_after_terminal_invocation(novel_id, pending)
+            if stuck is not None:
+                return stuck
             return AutopilotRecoveryDecision(
                 novel_id=novel_id,
                 next_stage=stage,
@@ -253,6 +264,115 @@ class AutopilotRecoveryPolicy:
         if self._macro_structure_exists(novel_id):
             return NovelStage.ACT_PLANNING.value
         return NovelStage.MACRO_PLANNING.value
+
+    def _retry_after_terminal_invocation(
+        self,
+        novel_id: str,
+        pending: Optional[dict[str, Any]],
+    ) -> Optional[AutopilotRecoveryDecision]:
+        """审阅闸门上挂着一个**已终止**的 invocation 时，不能继续空等。
+
+        ``novel_lifecycle`` 的全自动分支只看 ``has_active_invocation``，不看状态。
+        一旦某个 LLM 调用超时被判 ``failed``，它会被永远当成“还在跑”，守护进程
+        每 10 秒刷一行「保持等待 status=failed」空转到天荒地老（2026-12-06、
+        2026-12-12 各出现过一次，分别卡了 1 天和 9 小时）。
+
+        这里把「已终止」和「进行中」分开：审计失败 → 重试审计；重试次数用尽 →
+        跳过这一章继续写下一章，保证整本书不会停在一个章节上。
+        """
+        if not pending:
+            return None
+        status = str(pending.get("status") or "").strip().lower()
+        if status not in TERMINAL_INVOCATION_STATUSES:
+            return None
+        session_id = str(pending.get("id") or "")
+        if self._session_has_human_decision(session_id):
+            # 人已经对这个会话做过决定，交给人工流程，不自动重试
+            return None
+        operation = str(pending.get("operation") or "")
+        if not (operation.startswith("autopilot.") or operation.startswith("pipeline.")):
+            return None
+
+        chapter_number = self._session_chapter_number(pending)
+        current_chapter = self._current_uncompleted_chapter_number(novel_id)
+        # 会话挂的章节已经不是待处理章节，说明它是历史遗留的失败会话。
+        # 在它上面重试会把进度倒回上一章，只能按当前进度重新开阶段。
+        stale = (
+            chapter_number is not None
+            and current_chapter is not None
+            and chapter_number != current_chapter
+        )
+        attempts = self._terminal_attempts(novel_id, operation, chapter_number)
+        story_pipeline = self._is_story_pipeline_writing_enabled()
+
+        if not stale and chapter_number is not None and attempts < MAX_TERMINAL_RETRIES:
+            retry_audit = operation.endswith(".audit")
+            next_stage = NovelStage.AUDITING.value if retry_audit else NovelStage.WRITING.value
+            reason = "retry_terminal_invocation"
+            target_chapter = chapter_number
+        else:
+            next_stage = self._reopen_stage_for(novel_id, current_chapter, story_pipeline)
+            reason = "skip_terminal_invocation"
+            target_chapter = current_chapter
+
+        logger.warning(
+            "审阅闸门上的 invocation 已终止，不再空等 novel=%s op=%s status=%s 第 %s 次失败 → %s（%s）",
+            novel_id,
+            operation,
+            status,
+            attempts,
+            next_stage,
+            reason,
+        )
+        return AutopilotRecoveryDecision(
+            novel_id=novel_id,
+            next_stage=next_stage,
+            chapter_number=target_chapter,
+            clear_stop_signal=True,
+            clear_pending_invocation=True,
+            story_pipeline_mode=story_pipeline,
+            reason=reason,
+        )
+
+    @staticmethod
+    def _session_chapter_number(pending: dict[str, Any]) -> Optional[int]:
+        try:
+            ctx = json.loads(pending.get("context_json") or "{}")
+        except Exception:
+            return None
+        raw = ctx.get("chapter_number")
+        try:
+            return int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _terminal_attempts(
+        self,
+        novel_id: str,
+        operation: str,
+        chapter_number: Optional[int],
+    ) -> int:
+        """统计同一操作（同一章节）已经终止失败的次数，用于限制重试。"""
+        chapter_filter = ""
+        params: list[Any] = [novel_id, operation]
+        if chapter_number is not None:
+            chapter_filter = "AND CAST(json_extract(context_json, '$.chapter_number') AS INTEGER) = ?"
+            params.append(int(chapter_number))
+        try:
+            row = self._get_db().fetch_one(
+                f"""
+                SELECT COUNT(*) AS n
+                FROM ai_invocation_sessions
+                WHERE json_extract(context_json, '$.novel_id') = ?
+                  AND operation = ?
+                  AND status IN ('failed', 'cancelled')
+                  {chapter_filter}
+                """,
+                tuple(params),
+            )
+            return int(row["n"]) if row and row.get("n") is not None else 0
+        except Exception:
+            return 0
 
     def _retry_stage_after_interrupted_review(self, novel_id: str) -> str:
         latest = self._find_latest_autopilot_invocation(novel_id)
