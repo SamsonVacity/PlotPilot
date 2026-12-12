@@ -18,6 +18,10 @@ from typing import Deque, Dict, List, Optional, Tuple
 _NOVEL_ID_IN_BRACKETS = re.compile(r"\[(novel-[a-zA-Z0-9]+)\]")
 _NOVEL_ID_LOOSE = re.compile(r"(novel-[a-zA-Z0-9]+)")
 _LOG_ICON_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+# 日志行自带的本地时间前缀，例：``2026-12-12 13:33:29.166 INFO  pid=1 ...``
+_LOG_LINE_TS_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,6}))?\s"
+)
 
 _MAX_ENTRIES = 4000
 
@@ -125,6 +129,35 @@ def file_end_offset(log_path: str) -> int:
     return path.stat().st_size
 
 
+def log_line_timestamp_iso(line: str) -> Optional[str]:
+    """从日志行自带的 ``YYYY-MM-DD HH:MM:SS(.mmm)`` 前缀还原带时区的时间戳。
+
+    日志文件由本进程写入，前缀是**进程本地时间**（容器里就是 UTC）。原实现直接
+    用「读取时刻」当时间戳，导致刚重启看历史回顾时整屏日志都显示成当前时间；
+    而前端拿到不带偏移的字符串又会当浏览器本地时间解析，于是时间差一个时区
+    （2026-12-12 用户报「监控 · DAG 的实时日志时间不对」）。
+    这里把行内时间挂上本机时区偏移，前端 ``new Date`` 才能换算成本地时间。
+    """
+    m = _LOG_LINE_TS_RE.match(line or "")
+    if not m:
+        return None
+    year, month, day, hour, minute, second, frac = m.groups()
+    try:
+        micro = int((frac or "0").ljust(6, "0")[:6])
+        dt = datetime(
+            int(year),
+            int(month),
+            int(day),
+            int(hour),
+            int(minute),
+            int(second),
+            micro,
+        )
+    except ValueError:
+        return None
+    return dt.astimezone().isoformat()
+
+
 def read_incremental_log_file_lines(
     log_path: str,
     novel_id: str,
@@ -163,7 +196,7 @@ def read_incremental_log_file_lines(
             {
                 "seq": allocate_seq(),
                 "message": shorten_log_message(line),
-                "timestamp": datetime.now().isoformat(),
+                "timestamp": log_line_timestamp_iso(line) or datetime.now().astimezone().isoformat(),
                 "level": "INFO",
                 "logger": "file",
             }
@@ -248,7 +281,8 @@ class AutopilotRingLogHandler(logging.Handler):
             msg = record.getMessage()
             if record.exc_info:
                 msg = msg + "\n" + "".join(traceback.format_exception(*record.exc_info))
-            ts = datetime.fromtimestamp(record.created).isoformat()
+            # 带时区偏移：naive ISO 会被前端当浏览器本地时间解析，容器跑 UTC 时差 8 小时
+            ts = datetime.fromtimestamp(record.created).astimezone().isoformat()
             append_log_line(record.levelname, msg, record.name, ts)
         except Exception:
             self.handleError(record)

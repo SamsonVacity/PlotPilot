@@ -318,6 +318,16 @@ async def _is_client_disconnected() -> bool:
     return False
 
 
+def _now_iso() -> str:
+    """当前时间，**带时区偏移**。
+
+    SSE 事件里的 ``timestamp`` 由前端 ``new Date(iso)`` 解析。不带偏移的字符串
+    会被当成浏览器本地时间，而容器默认跑 UTC，于是「实时日志」整列时间差一个
+    时区（2026-12-12 用户报「监控 · DAG 的实时日志时间不对」）。
+    """
+    return datetime.now().astimezone().isoformat()
+
+
 def _stage_name_zh(stage: str) -> str:
     """阶段枚举值 → 中文（与前端驾驶舱一致）"""
     m = {
@@ -1916,7 +1926,7 @@ async def autopilot_log_stream(
         init_event = {
             "type": "connected",
             "message": "日志流已连接（含守护进程实时日志；阶段变更约 4s 去抖）",
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": _now_iso(),
             "metadata": init_meta,
         }
         yield f"data: {json.dumps(init_event, ensure_ascii=False)}\n\n"
@@ -2036,7 +2046,7 @@ async def autopilot_log_stream(
                         event = {
                             "type": "audit_event",
                             "message": _audit_event_message(audit_event["event_type"], audit_event["data"]),
-                            "timestamp": datetime.now().isoformat(),
+                            "timestamp": _now_iso(),
                             "metadata": {
                                 "event_type": audit_event["event_type"],
                                 "data": audit_event["data"],
@@ -2101,7 +2111,7 @@ async def autopilot_log_stream(
                     event = {
                         "type": "audit_event",
                         "message": _audit_event_message(audit_event["event_type"], audit_event["data"]),
-                        "timestamp": datetime.now().isoformat(),
+                        "timestamp": _now_iso(),
                         "metadata": {
                             "event_type": audit_event["event_type"],
                             "data": audit_event["data"],
@@ -2131,7 +2141,7 @@ async def autopilot_log_stream(
                         event = {
                             "type": "stage_change",
                             "message": f"阶段变更：{from_zh} → {to_zh}",
-                            "timestamp": datetime.now().isoformat(),
+                            "timestamp": _now_iso(),
                             "metadata": {
                                 "from_stage": last_emitted_stage,
                                 "to_stage": current_stage,
@@ -2154,7 +2164,7 @@ async def autopilot_log_stream(
                     event = {
                         "type": "beat_complete",
                         "message": f"{chapter_label}第 {act_display} 幕 · 片段 {done_1based} 已生成完毕",
-                        "timestamp": datetime.now().isoformat(),
+                        "timestamp": _now_iso(),
                         "metadata": {
                             "beat_index": last_beat,
                             "beat_index_1based": done_1based,
@@ -2169,7 +2179,7 @@ async def autopilot_log_stream(
                     event = {
                         "type": "beat_start",
                         "message": f"{chapter_label}第 {act_display} 幕 · 正在生成片段 {next_1based}",
-                        "timestamp": datetime.now().isoformat(),
+                        "timestamp": _now_iso(),
                         "metadata": {
                             "beat_index": current_beat,
                             "beat_index_1based": next_1based,
@@ -2200,7 +2210,7 @@ async def autopilot_log_stream(
                     event = {
                         "type": "beat_error",
                         "message": err_msg,
-                        "timestamp": datetime.now().isoformat(),
+                        "timestamp": _now_iso(),
                         "metadata": {"error_count": error_count},
                     }
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -2219,7 +2229,7 @@ async def autopilot_log_stream(
                         event = {
                             "type": "autopilot_complete",
                             "message": f"自动驾驶{_autopilot_status_zh(st)}",
-                            "timestamp": datetime.now().isoformat(),
+                            "timestamp": _now_iso(),
                             "metadata": {
                                 "status": st,
                                 "status_label": _autopilot_status_zh(st),
@@ -2271,7 +2281,7 @@ async def autopilot_log_stream(
                             f"全书 {n_done}/{tgt} 章 · 约 {tw} 字 · "
                             f"第 {act_display} 幕 · {beat_progress} · {stage_zh}{substep_hint}"
                         ),
-                        "timestamp": datetime.now().isoformat(),
+                        "timestamp": _now_iso(),
                         "metadata": {
                             "completed_chapters": n_done,
                             "target_chapters": tgt,
@@ -2309,7 +2319,7 @@ async def autopilot_log_stream(
                     heartbeat_event = {
                         "type": "heartbeat",
                         "message": "keepalive",
-                        "timestamp": datetime.now().isoformat()
+                        "timestamp": _now_iso()
                     }
                     yield f"data: {json.dumps(heartbeat_event, ensure_ascii=False)}\n\n"
                     heartbeat_counter = 0
@@ -2355,7 +2365,7 @@ async def autopilot_chapter_stream(novel_id: str):
         init_event = {
             "type": "connected",
             "message": "章节内容流已连接",
-            "timestamp": datetime.now().isoformat()
+            "timestamp": _now_iso()
         }
         yield f"data: {json.dumps(init_event, ensure_ascii=False)}\n\n"
 
@@ -2410,7 +2420,7 @@ async def autopilot_chapter_stream(novel_id: str):
                         event = {
                             "type": "autopilot_stopped",
                             "message": f"自动驾驶已停止: {shared['autopilot_status']}",
-                            "timestamp": datetime.now().isoformat(),
+                            "timestamp": _now_iso(),
                         }
                         yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                         break
@@ -2421,7 +2431,7 @@ async def autopilot_chapter_stream(novel_id: str):
                         event = {
                             "type": "chapter_chunk",
                             "message": "",
-                            "timestamp": datetime.now().isoformat(),
+                            "timestamp": _now_iso(),
                             "metadata": chunk_meta,
                         }
                         yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -2445,7 +2455,7 @@ async def autopilot_chapter_stream(novel_id: str):
                     event = {
                         "type": "autopilot_stopped",
                         "message": f"自动驾驶已停止: {novel.autopilot_status.value}",
-                        "timestamp": datetime.now().isoformat(),
+                        "timestamp": _now_iso(),
                     }
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                     break
@@ -2455,7 +2465,7 @@ async def autopilot_chapter_stream(novel_id: str):
                     event = {
                         "type": "paused_for_review",
                         "message": "等待审阅确认",
-                        "timestamp": datetime.now().isoformat(),
+                        "timestamp": _now_iso(),
                     }
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                     break
@@ -2474,7 +2484,7 @@ async def autopilot_chapter_stream(novel_id: str):
                                 "message": shared_live.get(
                                     "writing_substep_label", "章节执行剧本已就绪"
                                 ),
-                                "timestamp": datetime.now().isoformat(),
+                                "timestamp": _now_iso(),
                                 "metadata": {"chapter_number": ch_n},
                             }
                             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -2501,7 +2511,7 @@ async def autopilot_chapter_stream(novel_id: str):
                         event = {
                             "type": "chapter_start",
                             "message": f"开始撰写第 {chapter_number} 章正文",
-                            "timestamp": datetime.now().isoformat(),
+                            "timestamp": _now_iso(),
                             "metadata": {"chapter_number": chapter_number},
                         }
                         yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -2518,7 +2528,7 @@ async def autopilot_chapter_stream(novel_id: str):
                         event = {
                             "type": "chapter_chunk",
                             "message": "",
-                            "timestamp": datetime.now().isoformat(),
+                            "timestamp": _now_iso(),
                             "metadata": chunk_meta,
                         }
                         yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -2551,7 +2561,7 @@ async def autopilot_chapter_stream(novel_id: str):
                     heartbeat_event = {
                         "type": "heartbeat",
                         "message": "keepalive",
-                        "timestamp": datetime.now().isoformat()
+                        "timestamp": _now_iso()
                     }
                     yield f"data: {json.dumps(heartbeat_event, ensure_ascii=False)}\n\n"
                     heartbeat_counter = 0

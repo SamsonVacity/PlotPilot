@@ -282,17 +282,14 @@ function scheduleScrollUnlock(token: number) {
   }, runtimePerformance.autopilotPanel.terminalScrollUnlockDelayMs)
 }
 
-function formatTime(iso: string) {
-  try {
-    const d = new Date(iso)
-    return d.toLocaleTimeString('zh-CN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    })
-  } catch {
-    return '--:--:--'
-  }
+function formatTime(iso: string): string | null {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return null
+  return d.toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
 }
 
 function clipForUi(s: string) {
@@ -398,7 +395,10 @@ function buildDisplayRow(data: Record<string, unknown>): Row {
   const kind = kindForType(t, { ...meta, level: parsed.level, logger: parsed.logger }, parsed.http)
   const source = compactLogger(parsed.logger)
   const detail = parsed.text || message
-  const time = parsed.parsedTime || formatTime(timestamp)
+  // 时间一律以事件自带的 timestamp 为准（后端已带时区偏移），换算成浏览器本地时间。
+  // 日志行内嵌的 HH:MM:SS 只是**服务器本地时间**且没有日期，直接显示会差一个时区，
+  // 仅在 timestamp 不可解析时兜底。
+  const time = formatTime(timestamp) || parsed.parsedTime || '--:--:--'
   const text = clipForUi(detail)
 
   return {
