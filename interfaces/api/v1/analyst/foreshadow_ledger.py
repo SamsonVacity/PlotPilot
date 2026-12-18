@@ -1,4 +1,5 @@
 """伏笔手账本 API：主角/读者当下的疑问，本阶段兑现即可（不必写长文）。"""
+from domain.shared.time_utils import to_utc_iso, utcnow_iso
 import logging
 import sqlite3
 from fastapi import APIRouter, Depends, HTTPException, Path
@@ -69,7 +70,7 @@ def _entry_to_response(entry: SubtextLedgerEntry) -> SubtextEntryResponse:
         resolve_chapter_window=getattr(entry, "resolve_chapter_window", None),
         importance=getattr(entry, "importance", "medium"),
         is_priority_for_chapter=getattr(entry, "is_priority_for_chapter", False),
-        created_at=entry.created_at.isoformat(),
+        created_at=to_utc_iso(entry.created_at),
     )
 
 
@@ -162,7 +163,7 @@ async def list_subtext_entries(
                         question=f.description,
                         status=entry_status,
                         consumed_at_chapter=f.resolved_in_chapter,
-                        created_at=datetime.utcnow().isoformat(),
+                        created_at=utcnow_iso(),
                     )
                 )
 

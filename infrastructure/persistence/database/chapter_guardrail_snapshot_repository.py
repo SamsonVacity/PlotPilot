@@ -16,38 +16,39 @@ class ChapterGuardrailSnapshotRepository:
 
     def _ensure_table(self) -> None:
         try:
-            with self._db_pool.get_connection() as conn:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS chapter_guardrail_snapshots (
-                        novel_id TEXT NOT NULL,
-                        chapter_number INTEGER NOT NULL,
-                        report_json TEXT NOT NULL,
-                        updated_at TEXT NOT NULL,
-                        PRIMARY KEY (novel_id, chapter_number)
+            from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
+
+            with sqlite_writes_bypass_queue():
+                with self._db_pool.get_connection() as conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS chapter_guardrail_snapshots (
+                            novel_id TEXT NOT NULL,
+                            chapter_number INTEGER NOT NULL,
+                            report_json TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            PRIMARY KEY (novel_id, chapter_number)
+                        )
+                        """
                     )
-                    """
-                )
-                conn.commit()
+                    conn.commit()
         except Exception as e:
             logger.error("chapter_guardrail_snapshots 表创建失败: %s", e)
 
     def upsert(self, novel_id: str, chapter_number: int, report: Dict[str, Any]) -> None:
         payload = json.dumps(report, ensure_ascii=False)
         ts = datetime.now(timezone.utc).isoformat()
-        with self._db_pool.get_connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO chapter_guardrail_snapshots
-                    (novel_id, chapter_number, report_json, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(novel_id, chapter_number) DO UPDATE SET
-                    report_json = excluded.report_json,
-                    updated_at = excluded.updated_at
-                """,
-                (novel_id, chapter_number, payload, ts),
-            )
-            conn.commit()
+        self._db_pool.execute(
+            """
+            INSERT INTO chapter_guardrail_snapshots
+                (novel_id, chapter_number, report_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(novel_id, chapter_number) DO UPDATE SET
+                report_json = excluded.report_json,
+                updated_at = excluded.updated_at
+            """,
+            (novel_id, chapter_number, payload, ts),
+        )
 
     def get(self, novel_id: str, chapter_number: int) -> Optional[Dict[str, Any]]:
         with self._db_pool.get_connection() as conn:

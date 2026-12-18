@@ -14,8 +14,19 @@ _STREAMING_TAIL_RE = re.compile(r'"(\w+)"\s*:\s*"((?:[^"\\]|\\.)*)$')
 
 
 def _unescape_json_string(s: str) -> str:
-    # \\ must come first to avoid double-processing escaped sequences
-    return s.replace("\\\\", "\\").replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+    """按 JSON 字符串规则反转义（\\\\、\\n、\\t、\\"、\\uXXXX 等）。
+
+    旧实现是连续 replace：先 ``\\\\`` → ``\\`` 再 ``\\n`` → 换行，
+    会把 JSON 里的字面量反斜杠+n（原文 ``\\\\n``）错变成换行，且不认 ``\\uXXXX``。
+    这里直接交给 json.loads 处理（传入的是引号内的原始片段）。
+    """
+    if not s:
+        return s
+    try:
+        return json.loads(f'"{s}"')
+    except Exception:
+        # 流式片段可能以未完成的转义结尾（如 "abc\\"），退回原文避免报错
+        return s
 
 
 @dataclass

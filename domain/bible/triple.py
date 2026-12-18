@@ -1,6 +1,7 @@
 """
 三元组（知识图谱关系）领域模型
 """
+from domain.shared.time_utils import utcnow_naive
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -69,18 +70,18 @@ class Triple:
         """添加相关章节"""
         if chapter_id not in self.related_chapters:
             self.related_chapters.append(chapter_id)
-            self.updated_at = datetime.now()
+            self.updated_at = utcnow_naive()
 
     def increase_confidence(self, amount: float = 0.1):
         """提高置信度"""
         self.confidence = min(1.0, self.confidence + amount)
-        self.updated_at = datetime.now()
+        self.updated_at = utcnow_naive()
 
     def confirm(self):
         """确认三元组（将置信度设为 1.0，来源改为手动）"""
         self.confidence = 1.0
         self.source_type = SourceType.MANUAL
-        self.updated_at = datetime.now()
+        self.updated_at = utcnow_naive()
 
     def to_dict(self) -> dict:
         """转换为字典"""
@@ -129,8 +130,8 @@ class Triple:
             tags=data.get("tags", []),
             attributes=data.get("attributes", {}),
 
-            created_at=datetime.fromisoformat(data["created_at"]) if isinstance(data.get("created_at"), str) else data.get("created_at", datetime.now()),
-            updated_at=datetime.fromisoformat(data["updated_at"]) if isinstance(data.get("updated_at"), str) else data.get("updated_at", datetime.now()),
+            created_at=datetime.fromisoformat(data["created_at"]) if isinstance(data.get("created_at"), str) else data.get("created_at", utcnow_naive()),
+            updated_at=datetime.fromisoformat(data["updated_at"]) if isinstance(data.get("updated_at"), str) else data.get("updated_at", utcnow_naive()),
         )
 
     def get_relation_key(self) -> tuple:

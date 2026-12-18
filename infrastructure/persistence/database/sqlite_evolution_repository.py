@@ -81,7 +81,7 @@ class SqliteEvolutionRepository:
             )
         for conflict in snapshot.conflicts:
             self._insert_conflict(snapshot, conflict)
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def list_snapshots(
         self,
@@ -168,7 +168,7 @@ class SqliteEvolutionRepository:
             """,
             (utcnow_iso(), novel_id, branch_id, chapter_number),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
         return len(rows)
 
     def mark_blocked(self, snapshot_id: str, conflicts: List[Dict[str, Any]]) -> None:
@@ -185,7 +185,7 @@ class SqliteEvolutionRepository:
         if current:
             for conflict in conflicts or []:
                 self._insert_conflict(current, conflict)
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def update_overrides(
         self,
@@ -206,7 +206,7 @@ class SqliteEvolutionRepository:
                 snapshot_id,
             ),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def count_by_status(self, novel_id: str, branch_id: str = "main") -> Dict[str, int]:
         rows = self.db.fetch_all(
@@ -230,7 +230,7 @@ class SqliteEvolutionRepository:
             "UPDATE chapter_evolution_conflicts SET resolution_status=?, resolved_at=? WHERE conflict_id=?",
             (resolution_status, utcnow_iso(), conflict_id),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
         return True
 
     def _insert_conflict(self, snapshot: ChapterEvolutionSnapshot, conflict: Dict[str, Any]) -> None:

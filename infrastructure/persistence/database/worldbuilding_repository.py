@@ -1,6 +1,7 @@
 """
 Repository for Worldbuilding
 """
+from domain.shared.time_utils import utcnow_iso
 import json
 from typing import Optional
 from datetime import datetime
@@ -170,7 +171,7 @@ class WorldbuildingRepository:
                 int(worldbuilding.schema_version or 2),
                 json.dumps(dimensions, ensure_ascii=False),
                 worldbuilding.created_at.isoformat() if isinstance(worldbuilding.created_at, datetime) else worldbuilding.created_at,
-                datetime.now().isoformat(),
+                utcnow_iso(),
             ),
         )
         db.commit()

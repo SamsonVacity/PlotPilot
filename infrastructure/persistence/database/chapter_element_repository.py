@@ -1,6 +1,7 @@
 """
 章节元素关联 Repository
 """
+from domain.shared.time_utils import utcnow_iso
 
 from typing import Dict, List, Optional, Union
 from datetime import datetime
@@ -150,16 +151,25 @@ class ChapterElementRepository:
     async def delete(self, element_id: str) -> bool:
         """删除章节元素关联"""
         db = self._db()
-        cur = db.execute("DELETE FROM chapter_elements WHERE id = ?", (element_id,))
-        db.commit()
-        return getattr(cur, "rowcount", 0) > 0
+        existed = db.fetch_one(
+            "SELECT 1 FROM chapter_elements WHERE id = ?", (element_id,)
+        ) is not None
+        if existed:
+            db.execute("DELETE FROM chapter_elements WHERE id = ?", (element_id,))
+            db.commit()
+        return existed
 
     async def delete_by_chapter(self, chapter_id: str) -> int:
         """删除章节的所有元素关联"""
         db = self._db()
-        cur = db.execute("DELETE FROM chapter_elements WHERE chapter_id = ?", (chapter_id,))
-        db.commit()
-        return int(getattr(cur, "rowcount", 0) or 0)
+        row = db.fetch_one(
+            "SELECT COUNT(*) AS c FROM chapter_elements WHERE chapter_id = ?", (chapter_id,)
+        )
+        count = int(row["c"]) if row and row.get("c") is not None else 0
+        if count:
+            db.execute("DELETE FROM chapter_elements WHERE chapter_id = ?", (chapter_id,))
+            db.commit()
+        return count
 
     async def exists(
         self,
@@ -224,7 +234,7 @@ class ChapterElementRepository:
             """,
             (chapter_id, character_id),
         )
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
         if existing:
             elem_id = existing["id"]
             db.execute(

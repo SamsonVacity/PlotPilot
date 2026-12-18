@@ -1,8 +1,10 @@
 """Utilities for forcing built-in CPMS nodes to the packaged source."""
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import json
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
 
 from infrastructure.ai.prompt_registry import get_prompt_registry
@@ -10,6 +12,30 @@ from infrastructure.ai.prompt_registry import get_prompt_registry
 
 def _uid() -> str:
     return uuid.uuid4().hex[:12]
+
+
+def _fetch_one(db, sql: str, params: tuple = ()):
+    """读走 DatabaseConnection.fetch_one（返回 dict）；兼容只有 get_connection 的测试桩。"""
+    if hasattr(db, "fetch_one"):
+        return db.fetch_one(sql, params)
+    row = db.get_connection().execute(sql, params).fetchone()
+    return dict(row) if row else None
+
+
+@contextmanager
+def _write_tx(db):
+    """写走 DatabaseConnection.transaction（非 writer 线程整批入队）；兼容测试桩。"""
+    if hasattr(db, "transaction") and hasattr(db, "fetch_one"):
+        with db.transaction() as conn:
+            yield conn
+        return
+    conn = db.get_connection()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def force_sync_builtin_prompt_node(db, *, node_key: str, change_summary: str) -> bool:
@@ -25,70 +51,72 @@ def force_sync_builtin_prompt_node(db, *, node_key: str, change_summary: str) ->
     manager.ensure_seeded()
 
     prompt_record = normalize_prompt_record(load_node_dir(node_dir))
-    now = datetime.now().isoformat()
-    conn = db.get_connection()
+    now = utcnow_iso()
 
-    node_row = conn.execute(
+    node_row = _fetch_one(
+        db,
         "SELECT id, template_id, active_version_id FROM prompt_nodes WHERE node_key = ?",
         (node_key,),
-    ).fetchone()
+    )
     if node_row is None:
-        template_row = conn.execute(
-            "SELECT id FROM prompt_templates WHERE is_builtin = 1 LIMIT 1"
-        ).fetchone()
+        template_row = _fetch_one(
+            db,
+            "SELECT id FROM prompt_templates WHERE is_builtin = 1 LIMIT 1",
+        )
         if template_row is None:
             raise RuntimeError("builtin prompt template package not found")
         node_id = _uid()
         version_id = _uid()
-        conn.execute(
-            """
-            INSERT INTO prompt_nodes (
-                id, template_id, node_key, name, description, category, source,
-                output_format, contract_module, contract_model, tags, variables,
-                system_file, is_builtin, sort_order, active_version_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-            """,
-            (
-                node_id,
-                template_row["id"],
-                node_key,
-                prompt_record.get("name", ""),
-                prompt_record.get("description", ""),
-                prompt_record.get("category", "generation"),
-                prompt_record.get("source", ""),
-                prompt_record.get("output_format", "text"),
-                prompt_record.get("contract_module"),
-                prompt_record.get("contract_model"),
-                json.dumps(prompt_record.get("tags", []), ensure_ascii=False),
-                json.dumps(prompt_record.get("variables", []), ensure_ascii=False),
-                prompt_record.get("system_file"),
-                int(prompt_record.get("sort_order", 0)),
-                version_id,
-                now,
-                now,
-            ),
-        )
-        conn.execute(
-            """
-            INSERT INTO prompt_versions (
-                id, node_id, version_number, system_prompt, user_template,
-                change_summary, created_by, created_at
-            ) VALUES (?, ?, 1, ?, ?, ?, 'system', ?)
-            """,
-            (
-                version_id,
-                node_id,
-                prompt_record.get("system", ""),
-                prompt_record.get("user_template", ""),
-                change_summary,
-                now,
-            ),
-        )
-        conn.commit()
+        with _write_tx(db) as conn:
+            conn.execute(
+                """
+                INSERT INTO prompt_nodes (
+                    id, template_id, node_key, name, description, category, source,
+                    output_format, contract_module, contract_model, tags, variables,
+                    system_file, is_builtin, sort_order, active_version_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                """,
+                (
+                    node_id,
+                    template_row["id"],
+                    node_key,
+                    prompt_record.get("name", ""),
+                    prompt_record.get("description", ""),
+                    prompt_record.get("category", "generation"),
+                    prompt_record.get("source", ""),
+                    prompt_record.get("output_format", "text"),
+                    prompt_record.get("contract_module"),
+                    prompt_record.get("contract_model"),
+                    json.dumps(prompt_record.get("tags", []), ensure_ascii=False),
+                    json.dumps(prompt_record.get("variables", []), ensure_ascii=False),
+                    prompt_record.get("system_file"),
+                    int(prompt_record.get("sort_order", 0)),
+                    version_id,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO prompt_versions (
+                    id, node_id, version_number, system_prompt, user_template,
+                    change_summary, created_by, created_at
+                ) VALUES (?, ?, 1, ?, ?, ?, 'system', ?)
+                """,
+                (
+                    version_id,
+                    node_id,
+                    prompt_record.get("system", ""),
+                    prompt_record.get("user_template", ""),
+                    change_summary,
+                    now,
+                ),
+            )
         get_prompt_registry().invalidate_cache(node_key)
         return True
 
-    current_row = conn.execute(
+    current_row = _fetch_one(
+        db,
         """
         SELECT v.system_prompt, v.user_template, v.created_by, n.variables, n.name, n.description,
                n.category, n.source, n.output_format, n.sort_order
@@ -97,7 +125,7 @@ def force_sync_builtin_prompt_node(db, *, node_key: str, change_summary: str) ->
         WHERE n.id = ?
         """,
         (node_row["id"],),
-    ).fetchone()
+    )
     if current_row is None:
         raise RuntimeError(f"prompt node missing active version: {node_key}")
 
@@ -129,52 +157,53 @@ def force_sync_builtin_prompt_node(db, *, node_key: str, change_summary: str) ->
         get_prompt_registry().invalidate_cache(node_key)
         return False
 
-    version_row = conn.execute(
+    version_row = _fetch_one(
+        db,
         "SELECT COALESCE(MAX(version_number), 0) AS max_version FROM prompt_versions WHERE node_id = ?",
         (node_row["id"],),
-    ).fetchone()
+    )
     next_version = int((version_row["max_version"] if version_row else 0) or 0) + 1
     version_id = _uid()
-    conn.execute(
-        """
-        INSERT INTO prompt_versions (
-            id, node_id, version_number, system_prompt, user_template,
-            change_summary, created_by, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'system', ?)
-        """,
-        (
-            version_id,
-            node_row["id"],
-            next_version,
-            prompt_record.get("system", ""),
-            prompt_record.get("user_template", ""),
-            change_summary,
-            now,
-        ),
-    )
-    conn.execute(
-        """
-        UPDATE prompt_nodes
-        SET active_version_id = ?, name = ?, description = ?, category = ?, source = ?,
-            output_format = ?, tags = ?, variables = ?, system_file = ?, sort_order = ?,
-            updated_at = ?
-        WHERE id = ?
-        """,
-        (
-            version_id,
-            prompt_record.get("name", ""),
-            prompt_record.get("description", ""),
-            prompt_record.get("category", "generation"),
-            prompt_record.get("source", ""),
-            prompt_record.get("output_format", "text"),
-            json.dumps(prompt_record.get("tags", []), ensure_ascii=False),
-            json.dumps(prompt_record.get("variables", []), ensure_ascii=False),
-            prompt_record.get("system_file"),
-            int(prompt_record.get("sort_order", 0)),
-            now,
-            node_row["id"],
-        ),
-    )
-    conn.commit()
+    with _write_tx(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO prompt_versions (
+                id, node_id, version_number, system_prompt, user_template,
+                change_summary, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'system', ?)
+            """,
+            (
+                version_id,
+                node_row["id"],
+                next_version,
+                prompt_record.get("system", ""),
+                prompt_record.get("user_template", ""),
+                change_summary,
+                now,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE prompt_nodes
+            SET active_version_id = ?, name = ?, description = ?, category = ?, source = ?,
+                output_format = ?, tags = ?, variables = ?, system_file = ?, sort_order = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                version_id,
+                prompt_record.get("name", ""),
+                prompt_record.get("description", ""),
+                prompt_record.get("category", "generation"),
+                prompt_record.get("source", ""),
+                prompt_record.get("output_format", "text"),
+                json.dumps(prompt_record.get("tags", []), ensure_ascii=False),
+                json.dumps(prompt_record.get("variables", []), ensure_ascii=False),
+                prompt_record.get("system_file"),
+                int(prompt_record.get("sort_order", 0)),
+                now,
+                node_row["id"],
+            ),
+        )
     get_prompt_registry().invalidate_cache(node_key)
     return True

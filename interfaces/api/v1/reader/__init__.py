@@ -8,6 +8,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 
+from domain.shared.time_utils import to_utc_iso
 from application.reader.services.reader_simulation_service import ReaderSimulationService
 from application.reader.dtos.reader_feedback_dto import ChapterReaderReportDTO
 from infrastructure.persistence.database.reader_simulation_repository import (
@@ -173,7 +174,7 @@ async def get_chapter_simulation(novel_id: str, chapter_number: int):
                 "emotional_resonance": record.get("avg_emotional_resonance", 50.0),
             },
             "feedbacks": feedbacks,
-            "analyzed_at": record.get("created_at"),
+            "analyzed_at": to_utc_iso(record.get("created_at")),
         }}
 
     except HTTPException:
@@ -201,7 +202,7 @@ async def list_novel_simulations(novel_id: str):
                     "churn_risk": r.get("avg_churn_risk", 30.0),
                     "emotional_resonance": r.get("avg_emotional_resonance", 50.0),
                 },
-                "analyzed_at": r.get("created_at"),
+                "analyzed_at": to_utc_iso(r.get("created_at")),
             })
         return {"success": True, "data": {
             "novel_id": novel_id,
@@ -240,7 +241,7 @@ async def get_churn_alerts(novel_id: str, threshold: float = 60.0):
                 "avg_churn_risk": r.get("avg_churn_risk", 0),
                 "pain_points": all_pain_points[:6],
                 "pacing_verdict": r.get("pacing_verdict", ""),
-                "analyzed_at": r.get("created_at"),
+                "analyzed_at": to_utc_iso(r.get("created_at")),
             })
         return {"success": True, "data": {
             "novel_id": novel_id,

@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from domain.shared.time_utils import to_utc_iso
+
 if TYPE_CHECKING:
     from domain.novel.entities.chapter import Chapter
 
@@ -17,6 +19,8 @@ class ChapterDTO:
     word_count: int
     status: str
     generation_hint: str = ""
+    created_at: str = ""
+    updated_at: str = ""
 
     @classmethod
     def from_domain(cls, chapter: 'Chapter') -> 'ChapterDTO':
@@ -41,4 +45,6 @@ class ChapterDTO:
             word_count=chapter.word_count.value,
             status=status,
             generation_hint=getattr(chapter, 'generation_hint', '') or '',
+            created_at=to_utc_iso(getattr(chapter, 'created_at', None)),
+            updated_at=to_utc_iso(getattr(chapter, 'updated_at', None)),
         )

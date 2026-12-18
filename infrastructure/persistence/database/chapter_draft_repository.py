@@ -1,5 +1,6 @@
 """章节历史草稿仓储（章节重新生成前的版本快照）"""
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import logging
 import uuid
@@ -64,7 +65,7 @@ class ChapterDraftRepository:
 
         draft_id = str(uuid.uuid4())
         word_count = len(content.replace(" ", ""))
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
 
         sql = """
             INSERT INTO chapter_drafts

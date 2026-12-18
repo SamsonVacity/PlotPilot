@@ -14,16 +14,26 @@ function joinSegments(segments: Array<string | number | boolean>): string {
     .join('/')
 }
 
-function normalizeClientPath(path: string): string {
+function normalizeRelativePath(path: string): string {
   return path.startsWith('/') ? path : `/${path}`
 }
 
-export function apiClientPath(...segments: Array<string | number | boolean>): string {
-  return normalizeClientPath(joinSegments(segments))
+/**
+ * 仅用于 axios 实例 `apiClient`（其 baseURL 已包含 `/api/v1`）。
+ * 返回不带 `/api/v1` 前缀的路径，例如 `/novels/1`。
+ * 不要传给 `fetchJson / fetchOk / fetchUrl`。
+ */
+export function apiClientRelativePath(...segments: Array<string | number | boolean>): string {
+  return normalizeRelativePath(joinSegments(segments))
 }
 
-export function apiRootPath(...segments: Array<string | number | boolean>): string {
-  return `${API_V1_ROOT}${apiClientPath(...segments)}`
+/**
+ * 仅用于 `fetchJson / fetchOk / fetchUrl`（要求以 `/` 开头的绝对路径）。
+ * 返回自带 `/api/v1` 前缀的路径，例如 `/api/v1/novels/1`。
+ * 不要传给 axios 实例 `apiClient`（会拼成 `/api/v1/api/v1/...`）。
+ */
+export function fetchRootPath(...segments: Array<string | number | boolean>): string {
+  return `${API_V1_ROOT}${apiClientRelativePath(...segments)}`
 }
 
 export function withQuery(path: string, params: QueryParams = {}): string {
@@ -41,36 +51,33 @@ export function withQuery(path: string, params: QueryParams = {}): string {
 
 export const apiRoutes = {
   novels: {
-    root: () => apiClientPath('novels'),
-    detail: (novelId: string) => apiClientPath('novels', novelId),
-    stage: (novelId: string) => apiClientPath('novels', novelId, 'stage'),
-    statistics: (novelId: string) => apiClientPath('novels', novelId, 'statistics'),
-    autoApproveModeClient: (novelId: string) => apiClientPath('novels', novelId, 'auto-approve-mode'),
-    autoApproveMode: (novelId: string) => apiRootPath('novels', novelId, 'auto-approve-mode'),
-    chapters: (novelId: string, params?: QueryParams) =>
-      withQuery(apiRootPath('novels', novelId, 'chapters'), params),
-    chaptersClient: (novelId: string) => apiClientPath('novels', novelId, 'chapters'),
-    chapterStream: (novelId: string) => apiRootPath('autopilot', novelId, 'chapter-stream'),
-    exportNovel: (novelId: string) => apiClientPath('export', 'novel', novelId),
-    exportChapter: (chapterId: string) => apiClientPath('export', 'chapter', chapterId),
+    root: () => apiClientRelativePath('novels'),
+    detail: (novelId: string) => apiClientRelativePath('novels', novelId),
+    stage: (novelId: string) => apiClientRelativePath('novels', novelId, 'stage'),
+    statistics: (novelId: string) => apiClientRelativePath('novels', novelId, 'statistics'),
+    autoApproveModeClient: (novelId: string) => apiClientRelativePath('novels', novelId, 'auto-approve-mode'),
+    chaptersClient: (novelId: string) => apiClientRelativePath('novels', novelId, 'chapters'),
+    chapterStream: (novelId: string) => fetchRootPath('autopilot', novelId, 'chapter-stream'),
+    exportNovel: (novelId: string) => apiClientRelativePath('export', 'novel', novelId),
+    exportChapter: (chapterId: string) => apiClientRelativePath('export', 'chapter', chapterId),
   },
   autopilot: {
-    root: (novelId: string) => apiRootPath('autopilot', novelId),
-    status: (novelId: string) => apiRootPath('autopilot', novelId, 'status'),
-    start: (novelId: string) => apiRootPath('autopilot', novelId, 'start'),
-    stop: (novelId: string) => apiRootPath('autopilot', novelId, 'stop'),
-    resume: (novelId: string) => apiRootPath('autopilot', novelId, 'resume'),
+    root: (novelId: string) => fetchRootPath('autopilot', novelId),
+    status: (novelId: string) => fetchRootPath('autopilot', novelId, 'status'),
+    start: (novelId: string) => fetchRootPath('autopilot', novelId, 'start'),
+    stop: (novelId: string) => fetchRootPath('autopilot', novelId, 'stop'),
+    resume: (novelId: string) => fetchRootPath('autopilot', novelId, 'resume'),
     stream: (novelId: string, params?: QueryParams) =>
-      withQuery(apiRootPath('autopilot', novelId, 'stream'), params),
-    logStream: (novelId: string) => apiRootPath('autopilot', novelId, 'log-stream'),
-    circuitBreaker: (novelId: string) => apiRootPath('autopilot', novelId, 'circuit-breaker'),
-    circuitBreakerReset: (novelId: string) => apiRootPath('autopilot', novelId, 'circuit-breaker', 'reset'),
+      withQuery(fetchRootPath('autopilot', novelId, 'stream'), params),
+    logStream: (novelId: string) => fetchRootPath('autopilot', novelId, 'log-stream'),
+    circuitBreaker: (novelId: string) => fetchRootPath('autopilot', novelId, 'circuit-breaker'),
+    circuitBreakerReset: (novelId: string) => fetchRootPath('autopilot', novelId, 'circuit-breaker', 'reset'),
   },
   dag: {
-    events: (novelId: string) => withQuery(apiRootPath('dag', 'events'), { novel_id: novelId }),
+    events: (novelId: string) => withQuery(fetchRootPath('dag', 'events'), { novel_id: novelId }),
   },
   monitor: {
-    voiceDrift: (novelId: string) => apiRootPath('novels', novelId, 'monitor', 'voice-drift'),
-    tensionCurve: (novelId: string) => apiClientPath('novels', novelId, 'monitor', 'tension-curve'),
+    voiceDrift: (novelId: string) => fetchRootPath('novels', novelId, 'monitor', 'voice-drift'),
+    tensionCurve: (novelId: string) => fetchRootPath('novels', novelId, 'monitor', 'tension-curve'),
   },
 }

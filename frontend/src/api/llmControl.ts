@@ -11,6 +11,8 @@ export interface LLMPreset {
   default_model: string
   description: string
   tags: string[]
+  /** 预设对应的外部管理控制台地址（如超导智联「模型管理」） */
+  console_url?: string
 }
 
 export interface LLMProfile {
@@ -54,6 +56,10 @@ export interface LLMControlPanelData {
   config: LLMControlConfig
   presets: LLMPreset[]
   runtime: LLMRuntimeSummary
+  /** 超导智联模型网关地址（联动信息，随面板数据下发） */
+  cdzl_gateway_url?: string
+  /** 超导智联「模型管理」控制台地址 */
+  cdzl_console_url?: string
 }
 
 export interface LLMTestResult {
@@ -65,10 +71,29 @@ export interface LLMTestResult {
   error: string | null
 }
 
+export interface ModelPricing {
+  /** 输入价（缓存未命中），单位：currency / 1M tokens */
+  input?: number
+  /** 输出价，单位：currency / 1M tokens */
+  output?: number
+  /** 缓存命中输入价，单位：currency / 1M tokens */
+  cache_hit?: number
+  /** 图片单价（每张） */
+  image?: number
+  currency?: string
+}
+
 export interface ModelItem {
   id: string
   name: string
   owned_by: string
+  /** 模型类型（chat / image / audio / video / embedding / multimodal） */
+  type?: string
+  context_window?: number | null
+  max_output?: number | null
+  support_stream?: boolean | null
+  description?: string
+  pricing?: ModelPricing | null
 }
 
 export interface ModelListResponse {

@@ -72,7 +72,7 @@ class SqliteNarrativeEventRepository(NarrativeEventRepository):
             VALUES (?, ?, ?, ?, ?, ?)
         """
         self.db.execute(sql, (event_id, novel_id, chapter_number, event_summary, mutations_json, tags_json))
-        self.db.get_connection().commit()
+        self.db.commit()
 
         logger.info(f"Appended event {event_id} for novel {novel_id} chapter {chapter_number}")
         return event_id
@@ -101,7 +101,7 @@ class SqliteNarrativeEventRepository(NarrativeEventRepository):
                 tags = excluded.tags
         """
         self.db.execute(sql, (event_id, novel_id, chapter_number, event_summary, mutations_json, tags_json))
-        self.db.get_connection().commit()
+        self.db.commit()
 
         logger.info(f"Upserted event {event_id} for novel {novel_id} chapter {chapter_number}")
         return event_id
@@ -154,6 +154,6 @@ class SqliteNarrativeEventRepository(NarrativeEventRepository):
             WHERE novel_id = ? AND event_id = ?
         """
         self.db.execute(sql, (event_summary, tags_json, novel_id, event_id))
-        self.db.get_connection().commit()
+        self.db.commit()
 
         logger.info(f"Updated event {event_id} for novel {novel_id}")

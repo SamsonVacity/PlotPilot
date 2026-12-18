@@ -3,6 +3,7 @@
 """
 
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_naive
 
 import asyncio
 import uuid
@@ -135,9 +136,13 @@ class TripleRepository:
         self._kr.save_triple(novel_id, _triple_to_fact_dict(triple))
 
     def delete_triple_sync(self, triple_id: str) -> bool:
-        cur = self._db.execute("DELETE FROM triples WHERE id = ?", (triple_id,))
-        self._db.get_connection().commit()
-        return cur.rowcount > 0
+        existed = self._db.fetch_one(
+            "SELECT 1 FROM triples WHERE id = ?", (triple_id,)
+        ) is not None
+        if existed:
+            self._db.execute("DELETE FROM triples WHERE id = ?", (triple_id,))
+            self._db.commit()
+        return existed
 
     def get_starred_triple_ids_sync(self, novel_id: str) -> List[str]:
         """同步：返回用户标记星标的三元组 ID 列表。"""
@@ -149,12 +154,16 @@ class TripleRepository:
 
     def star_triple_sync(self, triple_id: str, starred: bool) -> bool:
         """同步：切换三元组星标状态，返回是否找到该条目。"""
-        cur = self._db.execute(
-            "UPDATE triples SET is_starred = ? WHERE id = ?",
-            (1 if starred else 0, triple_id),
-        )
-        self._db.get_connection().commit()
-        return cur.rowcount > 0
+        existed = self._db.fetch_one(
+            "SELECT 1 FROM triples WHERE id = ?", (triple_id,)
+        ) is not None
+        if existed:
+            self._db.execute(
+                "UPDATE triples SET is_starred = ? WHERE id = ?",
+                (1 if starred else 0, triple_id),
+            )
+            self._db.commit()
+        return existed
 
     def get_by_novel_sync(self, novel_id: str) -> List[Triple]:
         """同步：获取小说所有三元组。"""
@@ -334,8 +343,8 @@ class TripleRepository:
             description=row["description"],
             tags=list(tags.get(tid, [])),
             attributes=merged,
-            created_at=datetime.fromisoformat(created) if isinstance(created, str) else datetime.now(),
-            updated_at=datetime.fromisoformat(updated) if isinstance(updated, str) else datetime.now(),
+            created_at=datetime.fromisoformat(created) if isinstance(created, str) else utcnow_naive(),
+            updated_at=datetime.fromisoformat(updated) if isinstance(updated, str) else utcnow_naive(),
         )
 
     async def save(self, triple: Triple) -> Triple:
@@ -367,7 +376,7 @@ class TripleRepository:
         self._kr.append_triple_provenance_only(triple.novel_id, triple.id, rows)
 
     async def update(self, triple: Triple) -> Triple:
-        triple.updated_at = datetime.now()
+        triple.updated_at = utcnow_naive()
         self._kr.save_triple(triple.novel_id, _triple_to_fact_dict(triple))
         return triple
 
@@ -530,11 +539,20 @@ class TripleRepository:
         return out
 
     async def delete(self, triple_id: str) -> bool:
-        cur = self._db.execute("DELETE FROM triples WHERE id = ?", (triple_id,))
-        self._db.get_connection().commit()
-        return cur.rowcount > 0
+        existed = self._db.fetch_one(
+            "SELECT 1 FROM triples WHERE id = ?", (triple_id,)
+        ) is not None
+        if existed:
+            self._db.execute("DELETE FROM triples WHERE id = ?", (triple_id,))
+            self._db.commit()
+        return existed
 
     async def delete_by_novel(self, novel_id: str) -> int:
-        cur = self._db.execute("DELETE FROM triples WHERE novel_id = ?", (novel_id,))
-        self._db.get_connection().commit()
-        return cur.rowcount
+        row = self._db.fetch_one(
+            "SELECT COUNT(*) AS c FROM triples WHERE novel_id = ?", (novel_id,)
+        )
+        count = int(row["c"]) if row and row.get("c") is not None else 0
+        if count:
+            self._db.execute("DELETE FROM triples WHERE novel_id = ?", (novel_id,))
+            self._db.commit()
+        return count

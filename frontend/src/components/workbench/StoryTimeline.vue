@@ -84,6 +84,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { computed, ref, watch } from 'vue'
 import { useMessage, useDialog } from 'naive-ui'
 import { chroniclesApi, type ChronicleRow, type ChronicleStoryEvent, type ChronicleSnapshot } from '@/api/chronicles'
@@ -144,7 +145,7 @@ function isHighlighted(chapterIndex: number): boolean {
 
 function formatTime(timestamp: string | null): string {
   if (!timestamp) return ''
-  const date = new Date(timestamp)
+  const date = parseServerDate(timestamp)
   const now = new Date()
   const diff = now.getTime() - date.getTime()
   if (diff < 0) return date.toLocaleString('zh-CN')

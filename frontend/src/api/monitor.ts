@@ -2,11 +2,8 @@
  * 监控大盘 API
  */
 
-import type { AxiosRequestConfig } from 'axios'
-
-import { apiClient } from './config'
 import { apiRoutes } from './endpoints'
-import { fetchJson } from './http'
+import { fetchJson, type FetchJsonOptions } from './http'
 
 export interface TensionPoint {
   chapter: number
@@ -39,11 +36,8 @@ export interface VoiceDriftApiItem {
 }
 
 export const monitorApi = {
-  getTensionCurve(novelId: string, config?: AxiosRequestConfig): Promise<TensionCurveResponse> {
-    return apiClient.get(
-      apiRoutes.monitor.tensionCurve(novelId),
-      config,
-    ) as unknown as Promise<TensionCurveResponse>
+  getTensionCurve(novelId: string, options?: FetchJsonOptions): Promise<TensionCurveResponse> {
+    return fetchJson<TensionCurveResponse>(apiRoutes.monitor.tensionCurve(novelId), options)
   },
 
   getVoiceDrift(novelId: string): Promise<VoiceDriftApiItem[]> {

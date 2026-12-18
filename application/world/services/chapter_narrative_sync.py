@@ -4,6 +4,7 @@ beat_sections：`_resolve_beat_sections`（宏观条，叙事节拍或结构树�
 micro_beats：写作指挥器快照或 bundle；**不作为** magnify_outline 的假微观节拍。
 """
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import asyncio
 import json
@@ -1690,7 +1691,7 @@ def _initialize_first_chapter_snapshot(
 
         # 创建初始快照
         snapshot_id = f"snapshot-{uuid.uuid4()}"
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
 
         cursor.execute("""
             INSERT INTO novel_snapshots (

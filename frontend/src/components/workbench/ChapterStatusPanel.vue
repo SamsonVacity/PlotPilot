@@ -242,6 +242,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { ref, watch, computed } from 'vue'
 import { useMessage } from 'naive-ui'
 import type { GenerateChapterWorkflowResponse } from '../../api/workflow'
@@ -378,7 +379,7 @@ function qualityLabel(key: string): string {
 
 function formatTime(t: string) {
   try {
-    return new Date(t).toLocaleString('zh-CN', {
+    return parseServerDate(t).toLocaleString('zh-CN', {
       month: 'numeric',
       day: 'numeric',
       hour: '2-digit',

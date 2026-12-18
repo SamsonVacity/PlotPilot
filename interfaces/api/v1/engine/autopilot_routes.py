@@ -153,63 +153,71 @@ def _persist_autopilot_running_sync(
     except ValueError:
         patch_stage = NovelStage.MACRO_PLANNING
 
-    repo.patch(
-        NovelId(novel_id),
-        autopilot_status=AutopilotStatus.RUNNING,
-        max_auto_chapters=max_auto_chapters,
-        current_auto_chapters=novel.current_auto_chapters or 0,
-        consecutive_error_count=0,
-        target_chapters=target_chapters,
-        target_words_per_chapter=target_words_per_chapter,
-        current_stage=patch_stage,
-        active_pipeline_step="",
-        active_pipeline_run_id="",
-        last_stable_stage=decision.next_stage,
-    )
+    from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
 
+    # 先把策略清理等之前入队的写入排空，再做直连写，避免队列里的旧写入晚于本次直写落地
     pq = get_persistence_queue()
     if pq is not None:
         pq.wait_until_idle(timeout=runtime_settings.persistence_idle_timeout_seconds)
 
-    row = get_database().fetch_one(
-        "SELECT autopilot_status FROM novels WHERE id = ?",
-        (novel_id,),
-    )
-    ap = (row or {}).get("autopilot_status") if row else None
-    if ap != "running":
-        logger.warning(
-            "autopilot persist: novel_id=%s DB 仍为 %r，兜底 UPDATE running",
-            novel_id,
-            ap,
+    # 本函数运行在线程池线程上（不是持久化消费者线程）：
+    # 若走队列，repo.patch / UPDATE 只是入队，后面的 SELECT 可能读到旧值
+    # （旧版 wait_until_idle 基于 qsize，消费者已出队但尚未提交时会提前返回，
+    #  曾导致读回旧的 autopilot_status 与旧 epoch）。这里显式直连 SQLite：
+    # 本线程持有独立连接，commit 后立刻可读。
+    with sqlite_writes_bypass_queue():
+        repo.patch(
+            NovelId(novel_id),
+            autopilot_status=AutopilotStatus.RUNNING,
+            max_auto_chapters=max_auto_chapters,
+            current_auto_chapters=novel.current_auto_chapters or 0,
+            consecutive_error_count=0,
+            target_chapters=target_chapters,
+            target_words_per_chapter=target_words_per_chapter,
+            current_stage=patch_stage,
+            active_pipeline_step="",
+            active_pipeline_run_id="",
+            last_stable_stage=decision.next_stage,
         )
-        get_database().execute(
-            """UPDATE novels SET autopilot_status = 'running', updated_at = CURRENT_TIMESTAMP
-               WHERE id = ?""",
+
+        db = get_database()
+        row = db.fetch_one(
+            "SELECT autopilot_status FROM novels WHERE id = ?",
             (novel_id,),
         )
-        get_database().commit()
-        if pq is not None:
-            pq.wait_until_idle(timeout=runtime_settings.persistence_fallback_idle_timeout_seconds)
+        ap = (row or {}).get("autopilot_status") if row else None
+        if ap != "running":
+            logger.warning(
+                "autopilot persist: novel_id=%s DB 仍为 %r，兜底 UPDATE running",
+                novel_id,
+                ap,
+            )
+            db.execute(
+                """UPDATE novels SET autopilot_status = 'running', updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (novel_id,),
+            )
+            db.commit()
 
-    row = get_database().fetch_one(
-        "SELECT autopilot_run_epoch FROM novels WHERE id = ?",
-        (novel_id,),
-    )
-    old_epoch = int((row or {}).get("autopilot_run_epoch") or 0)
-    new_epoch = old_epoch + 1
-    get_database().execute(
-        """
-        UPDATE novels
-        SET autopilot_run_epoch = ?,
-            active_pipeline_step = '',
-            active_pipeline_run_id = '',
-            last_stable_stage = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-        """,
-        (new_epoch, decision.next_stage, novel_id),
-    )
-    get_database().commit()
+        # epoch 用 SQL 原子自增后再读回，避免"读旧值 +1"写出重复 epoch
+        db.execute(
+            """
+            UPDATE novels
+            SET autopilot_run_epoch = COALESCE(autopilot_run_epoch, 0) + 1,
+                active_pipeline_step = '',
+                active_pipeline_run_id = '',
+                last_stable_stage = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (decision.next_stage, novel_id),
+        )
+        db.commit()
+        row = db.fetch_one(
+            "SELECT autopilot_run_epoch FROM novels WHERE id = ?",
+            (novel_id,),
+        )
+        new_epoch = int((row or {}).get("autopilot_run_epoch") or 0)
     return {"decision": decision, "run_epoch": new_epoch}
 
 
@@ -238,16 +246,19 @@ def _persist_autopilot_resume_sync(
         resolved_stage = NovelStage(next_stage)
     except ValueError:
         resolved_stage = NovelStage.ACT_PLANNING
-    get_novel_repository().patch(
-        NovelId(novel_id),
-        autopilot_status=AutopilotStatus.RUNNING,
-        current_stage=resolved_stage,
-        current_act=current_act or 0,
-        consecutive_error_count=0,
-        active_pipeline_step="",
-        active_pipeline_run_id="",
-        last_stable_stage=resolved_stage.value,
-    )
+    from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
+
+    with sqlite_writes_bypass_queue():
+        get_novel_repository().patch(
+            NovelId(novel_id),
+            autopilot_status=AutopilotStatus.RUNNING,
+            current_stage=resolved_stage,
+            current_act=current_act or 0,
+            consecutive_error_count=0,
+            active_pipeline_step="",
+            active_pipeline_run_id="",
+            last_stable_stage=resolved_stage.value,
+        )
     return result
 
 

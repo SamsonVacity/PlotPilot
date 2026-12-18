@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from domain.shared.time_utils import to_utc_iso
 from application.codex.chronicles_service import build_chronicles_rows
 from domain.novel.value_objects.novel_id import NovelId
 
@@ -66,7 +67,7 @@ def _foreshadow_entry_dict(entry) -> Dict[str, Any]:
         "question": entry.question,
         "status": entry.status,
         "consumed_at_chapter": entry.consumed_at_chapter,
-        "created_at": entry.created_at.isoformat() if entry.created_at else "",
+        "created_at": to_utc_iso(entry.created_at) if entry.created_at else "",
     }
 
 

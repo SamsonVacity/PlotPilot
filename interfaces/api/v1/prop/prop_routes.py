@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from domain.shared.time_utils import utcnow_iso
+from domain.shared.time_utils import to_utc_iso, utcnow_iso
 from interfaces.api.dependencies import (
     get_novel_service,
     get_prop_event_repository,
@@ -110,8 +110,8 @@ def _prop_to_dto(prop) -> PropDTO:
         resolved_chapter=prop.resolved_chapter,
         holder_character_id=prop.holder_character_id,
         attributes=prop.attributes,
-        created_at=prop.created_at,
-        updated_at=prop.updated_at,
+        created_at=to_utc_iso(prop.created_at),
+        updated_at=to_utc_iso(prop.updated_at),
     )
 
 
@@ -254,7 +254,7 @@ async def list_prop_events(
             actor_character_id=e.actor_character_id,
             from_holder_id=e.from_holder_id,
             to_holder_id=e.to_holder_id,
-            created_at=e.created_at,
+            created_at=to_utc_iso(e.created_at),
         )
         for e in events
     ]
@@ -304,5 +304,5 @@ async def create_prop_event(
         actor_character_id=event.actor_character_id,
         from_holder_id=event.from_holder_id,
         to_holder_id=event.to_holder_id,
-        created_at=event.created_at,
+        created_at=to_utc_iso(event.created_at),
     )

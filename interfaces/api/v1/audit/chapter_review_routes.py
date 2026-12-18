@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import List, Optional
 
+from domain.shared.time_utils import to_utc_iso
 from application.audit.services.chapter_review_service import ChapterReviewService
 from interfaces.api.dependencies import get_chapter_review_service
 
@@ -64,7 +65,7 @@ async def review_chapter(
             ],
             overall_score=result.overall_score,
             improvement_suggestions=result.improvement_suggestions,
-            reviewed_at=result.reviewed_at.isoformat()
+            reviewed_at=to_utc_iso(result.reviewed_at)
         )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))

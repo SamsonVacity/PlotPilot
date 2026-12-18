@@ -89,6 +89,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { NTag } from 'naive-ui'
 import { autopilotApi } from '@/api/autopilot'
@@ -282,14 +283,17 @@ function scheduleScrollUnlock(token: number) {
   }, runtimePerformance.autopilotPanel.terminalScrollUnlockDelayMs)
 }
 
-function formatTime(iso: string): string | null {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return null
-  return d.toLocaleTimeString('zh-CN', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  })
+function formatTime(iso: string) {
+  try {
+    const d = parseServerDate(iso)
+    return d.toLocaleTimeString('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+  } catch {
+    return '--:--:--'
+  }
 }
 
 function clipForUi(s: string) {

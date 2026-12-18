@@ -13,6 +13,7 @@
 - 用户干预 → MANUAL（保留24小时）
 """
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -83,7 +84,7 @@ class Checkpoint:
     outline: str = ""
     recent_chapters_summary: str = ""
 
-    created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    created_at: str = field(default_factory=lambda: utcnow_iso())
 
     @classmethod
     def create(

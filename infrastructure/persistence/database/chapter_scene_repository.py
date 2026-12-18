@@ -1,6 +1,7 @@
 """
 章节场景 Repository
 """
+from domain.shared.time_utils import utcnow_naive
 
 import json
 from typing import Dict, List, Optional, Union
@@ -56,7 +57,7 @@ class ChapterSceneRepository:
 
     async def update(self, scene: ChapterScene) -> ChapterScene:
         """更新章节场景"""
-        scene.updated_at = datetime.now()
+        scene.updated_at = utcnow_naive()
         db = self._db()
         db.execute(
             """
@@ -142,16 +143,25 @@ class ChapterSceneRepository:
     async def delete(self, scene_id: str) -> bool:
         """删除场景"""
         db = self._db()
-        cur = db.execute("DELETE FROM chapter_scenes WHERE id = ?", (scene_id,))
-        db.commit()
-        return getattr(cur, "rowcount", 0) > 0
+        existed = db.fetch_one(
+            "SELECT 1 FROM chapter_scenes WHERE id = ?", (scene_id,)
+        ) is not None
+        if existed:
+            db.execute("DELETE FROM chapter_scenes WHERE id = ?", (scene_id,))
+            db.commit()
+        return existed
 
     async def delete_by_chapter(self, chapter_id: str) -> int:
         """删除章节的所有场景"""
         db = self._db()
-        cur = db.execute("DELETE FROM chapter_scenes WHERE chapter_id = ?", (chapter_id,))
-        db.commit()
-        return int(getattr(cur, "rowcount", 0) or 0)
+        row = db.fetch_one(
+            "SELECT COUNT(*) AS c FROM chapter_scenes WHERE chapter_id = ?", (chapter_id,)
+        )
+        count = int(row["c"]) if row and row.get("c") is not None else 0
+        if count:
+            db.execute("DELETE FROM chapter_scenes WHERE chapter_id = ?", (chapter_id,))
+            db.commit()
+        return count
 
     def _row_to_entity(self, row: Union[Row, object]) -> ChapterScene:
         """将数据库行转换为实体"""

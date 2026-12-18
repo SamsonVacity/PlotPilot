@@ -54,6 +54,11 @@ class OpenAIProvider(BaseProvider):
         client_kwargs["http_client"] = self._http_client
         self.async_client = AsyncOpenAI(**client_kwargs)
 
+    def _capability_key(self, base_url: str, config: GenerationConfig) -> str:
+        """降级缓存键：按 (网关, 模型) 维度记录能力，避免同一网关换模型互相影响。"""
+        model = getattr(config, "model", None) or self.settings.default_model or ""
+        return f"{(base_url or '').rstrip('/')}|{model}"
+
     async def generate(
         self,
         prompt: Prompt,
@@ -61,19 +66,20 @@ class OpenAIProvider(BaseProvider):
     ) -> GenerationResult:
         try:
             base_url = self.settings.base_url or "https://api.openai.com/v1"
-            use_responses = not self._use_legacy and base_url not in self.__class__._fallback_to_chat_cache
+            cache_key = self._capability_key(base_url, config)
+            use_responses = not self._use_legacy and cache_key not in self.__class__._fallback_to_chat_cache
 
             if use_responses:
                 try:
                     return await self._generate_via_responses(prompt, config)
                 except (openai.NotFoundError, openai.BadRequestError) as e:
                     logger.info(f"Responses API unsupported for {base_url}, falling back to chat completions: {str(e)}")
-                    self.__class__._fallback_to_chat_cache.add(base_url)
+                    self.__class__._fallback_to_chat_cache.add(cache_key)
                 except Exception as e:
                     # 某些网关在路径错误时可能不抛严格的 404 而是抛出其他错误，如果消息含有明确路径错误也尝试降级
                     if "404" in str(e) or "Not Found" in str(e) or "400" in str(e) or "Account invalid" in str(e) or "INVALID_ARGUMENT" in str(e):
                         logger.info(f"Gateway returned error for Responses API ({base_url}), falling back: {str(e)}")
-                        self.__class__._fallback_to_chat_cache.add(base_url)
+                        self.__class__._fallback_to_chat_cache.add(cache_key)
                     else:
                         raise
 
@@ -110,7 +116,9 @@ class OpenAIProvider(BaseProvider):
                             "json_schema 不支持，自动降级到 json_object: %s (错误: %s)",
                             base_url, str(e)[:100]
                         )
-                        self.__class__._json_schema_unsupported_cache.add(base_url)
+                        self.__class__._json_schema_unsupported_cache.add(
+                            self._capability_key(base_url, config)
+                        )
                         request_kwargs["response_format"] = {"type": "json_object"}
                         response = await self.async_client.chat.completions.create(**request_kwargs)
                     else:
@@ -160,7 +168,8 @@ class OpenAIProvider(BaseProvider):
     ) -> AsyncIterator[str]:
         try:
             base_url = self.settings.base_url or "https://api.openai.com/v1"
-            use_responses = not self._use_legacy and base_url not in self.__class__._fallback_to_chat_cache
+            cache_key = self._capability_key(base_url, config)
+            use_responses = not self._use_legacy and cache_key not in self.__class__._fallback_to_chat_cache
 
             if use_responses:
                 try:
@@ -187,11 +196,11 @@ class OpenAIProvider(BaseProvider):
                         'falling back to chat completions for this request.'
                     )
                 except (openai.NotFoundError, openai.BadRequestError):
-                    self.__class__._fallback_to_chat_cache.add(base_url)
+                    self.__class__._fallback_to_chat_cache.add(cache_key)
                     logger.info(f"Stream: Responses API unsupported for {base_url}, falling back.")
                 except Exception as e:
                     if "404" in str(e) or "Not Found" in str(e) or "400" in str(e) or "Account invalid" in str(e) or "INVALID_ARGUMENT" in str(e):
-                        self.__class__._fallback_to_chat_cache.add(base_url)
+                        self.__class__._fallback_to_chat_cache.add(cache_key)
                         logger.info(f"Stream: Gateway returned error for Responses API ({base_url}), falling back.")
                     else:
                         logger.error(f"[Responses Stream] Failed: {e}")
@@ -253,7 +262,10 @@ class OpenAIProvider(BaseProvider):
             fmt = config.response_format
             base_url = (self.settings.base_url or "").rstrip("/")
 
-            if fmt.get("type") == "json_schema" and base_url in self.__class__._json_schema_unsupported_cache:
+            if (
+                fmt.get("type") == "json_schema"
+                and self._capability_key(base_url, config) in self.__class__._json_schema_unsupported_cache
+            ):
                 # 已知不支持 json_schema，自动降级到 json_object
                 logger.debug("json_schema 已知不支持，降级到 json_object: %s", base_url)
                 kwargs["response_format"] = {"type": "json_object"}
@@ -455,20 +467,6 @@ class OpenAIProvider(BaseProvider):
         if not getattr(chunk, "choices", None):
             # 🔥 容错：部分网关返回的流式 chunk 没有 choices 字段
             # 例如 DeepSeek-R1 的 reasoning_content 字段在顶层
-            return ""
-
-        choice = chunk.choices[0]
-        delta = getattr(choice, "delta", None)
-        content = getattr(delta, "content", None)
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            return OpenAIProvider._normalize_chat_completion_content(content)
-        return ""
-
-    @staticmethod
-    def _extract_text_from_stream_chunk(chunk: Any) -> str:
-        if not getattr(chunk, "choices", None):
             return ""
 
         delta = getattr(chunk.choices[0], "delta", None)

@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from domain.shared.time_utils import to_utc_iso
+
 
 @dataclass
 class ReaderDimensionScoresDTO:
@@ -77,7 +79,7 @@ class ChapterReaderReportDTO:
             "overall_readability": round(self.overall_readability, 1),
             "chapter_hook_strength": self.chapter_hook_strength,
             "pacing_verdict": self.pacing_verdict,
-            "analyzed_at": self.analyzed_at.isoformat() if self.analyzed_at else None,
+            "analyzed_at": to_utc_iso(self.analyzed_at) if self.analyzed_at else None,
             # 便捷聚合：三个读者的平均分
             "avg_scores": self._compute_avg_scores(),
             "is_error_placeholder": self.is_error_placeholder,

@@ -6,6 +6,7 @@ from domain.cast.aggregates.cast_graph import CastGraph
 from domain.cast.repositories.cast_repository import CastRepository
 from domain.novel.value_objects.novel_id import NovelId
 from infrastructure.persistence.mappers.cast_mapper import CastMapper
+from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
 
 logger = logging.getLogger(__name__)
 
@@ -30,17 +31,18 @@ class SqliteCastRepository(CastRepository):
 
     def _ensure_table(self) -> None:
         """Ensure cast_snapshots table exists"""
-        conn = self.db.get_connection()
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS cast_snapshots (
-                novel_id TEXT PRIMARY KEY,
-                data TEXT NOT NULL,
-                version INTEGER DEFAULT 1,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        conn.commit()
+        with sqlite_writes_bypass_queue():
+            conn = self.db.get_connection()
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS cast_snapshots (
+                    novel_id TEXT PRIMARY KEY,
+                    data TEXT NOT NULL,
+                    version INTEGER DEFAULT 1,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            conn.commit()
 
     def save(self, cast_graph: CastGraph) -> None:
         """Save cast graph as JSON blob
@@ -52,8 +54,7 @@ class SqliteCastRepository(CastRepository):
         data = CastMapper.to_dict(cast_graph)
         json_data = json.dumps(data, ensure_ascii=False, indent=2)
 
-        conn = self.db.get_connection()
-        conn.execute("""
+        self.db.execute("""
             INSERT INTO cast_snapshots (novel_id, data, updated_at)
             VALUES (?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(novel_id) DO UPDATE SET
@@ -61,7 +62,6 @@ class SqliteCastRepository(CastRepository):
                 version = version + 1,
                 updated_at = CURRENT_TIMESTAMP
         """, (novel_id, json_data))
-        conn.commit()
 
         logger.info(f"Saved cast graph for novel {novel_id}")
 
@@ -99,12 +99,10 @@ class SqliteCastRepository(CastRepository):
         Args:
             novel_id: Novel ID
         """
-        conn = self.db.get_connection()
-        conn.execute(
+        self.db.execute(
             "DELETE FROM cast_snapshots WHERE novel_id = ?",
             (novel_id.value,)
         )
-        conn.commit()
         logger.info(f"Deleted cast graph for novel {novel_id.value}")
 
     def exists(self, novel_id: NovelId) -> bool:

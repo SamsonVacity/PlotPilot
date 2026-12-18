@@ -1,6 +1,7 @@
 """
 故事结构节点领域模型
 """
+from domain.shared.time_utils import utcnow_naive
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -210,8 +211,8 @@ class StoryNode:
             # 元数据
             metadata=data.get("metadata", {}),
 
-            created_at=datetime.fromisoformat(data["created_at"]) if isinstance(data.get("created_at"), str) else data.get("created_at", datetime.now()),
-            updated_at=datetime.fromisoformat(data["updated_at"]) if isinstance(data.get("updated_at"), str) else data.get("updated_at", datetime.now()),
+            created_at=datetime.fromisoformat(data["created_at"]) if isinstance(data.get("created_at"), str) else data.get("created_at", utcnow_naive()),
+            updated_at=datetime.fromisoformat(data["updated_at"]) if isinstance(data.get("updated_at"), str) else data.get("updated_at", utcnow_naive()),
         )
 
 

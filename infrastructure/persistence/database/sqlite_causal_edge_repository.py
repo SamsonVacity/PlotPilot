@@ -37,7 +37,7 @@ class SqliteCausalEdgeRepository(CausalEdgeRepository):
             int(edge.is_resolved), edge.resolved_chapter,
             edge.id,
         ))
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def save_batch(self, edges: List[CausalEdge]) -> None:
         """批量保存因果边"""
@@ -90,7 +90,7 @@ class SqliteCausalEdgeRepository(CausalEdgeRepository):
                WHERE id = ?""",
             (chapter, edge_id),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def get_high_strength_unresolved(self, novel_id: str, min_strength: float = 0.7) -> List[CausalEdge]:
         """获取高强度的未闭环因果边"""
@@ -101,9 +101,13 @@ class SqliteCausalEdgeRepository(CausalEdgeRepository):
         return [self._row_to_edge(row) for row in rows]
 
     def delete(self, edge_id: str) -> bool:
-        cur = self.db.execute("DELETE FROM causal_edges WHERE id = ?", (edge_id,))
-        self.db.get_connection().commit()
-        return cur.rowcount > 0
+        existed = self.db.fetch_one(
+            "SELECT 1 FROM causal_edges WHERE id = ?", (edge_id,)
+        ) is not None
+        if existed:
+            self.db.execute("DELETE FROM causal_edges WHERE id = ?", (edge_id,))
+            self.db.commit()
+        return existed
 
     def _row_to_edge(self, row) -> CausalEdge:
         """将数据库行转换为 CausalEdge 对象"""

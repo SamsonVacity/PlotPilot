@@ -82,6 +82,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { computed, onMounted, ref } from 'vue'
 import { NTooltip, NSpin, NDropdown, NButton, useMessage } from 'naive-ui'
 import { useStatsStore } from '@/stores/statsStore'
@@ -230,7 +231,7 @@ function formatStatsError(err: unknown): string {
 function formatDate(dateStr: string | undefined): string {
   if (!dateStr) return '—'
   try {
-    const date = new Date(dateStr)
+    const date = parseServerDate(dateStr)
     const now = new Date()
     const diffMs = now.getTime() - date.getTime()
     const diffDays = Math.floor(diffMs / MS_PER_DAY)

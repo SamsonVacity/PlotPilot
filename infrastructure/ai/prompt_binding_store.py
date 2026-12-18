@@ -14,6 +14,7 @@ Example:
     - ("beat-focus-instructions", "beat_template", priority=1)
 """
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import json
 import logging
@@ -166,15 +167,14 @@ class PromptBindingStore:
     ) -> WorkflowDefinition:
         """创建工作流定义。"""
         db = self._get_db()
-        conn = db.get_connection()
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
 
-        conn.execute("""
+        db.execute("""
             INSERT INTO prompt_workflows
             (id, name, description, is_builtin, sort_order, created_at, updated_at)
             VALUES (?, ?, ?, 0, 0, ?, ?)
         """, (workflow_id, name, description, now, now))
-        conn.commit()
+        db.commit()
 
         return WorkflowDefinition(id=workflow_id, name=name, description=description)
 
@@ -188,17 +188,16 @@ class PromptBindingStore:
     ) -> BindingEntry:
         """向工作流添加绑定。"""
         db = self._get_db()
-        conn = db.get_connection()
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
         bind_id = uuid.uuid4().hex[:12]
 
-        conn.execute("""
+        db.execute("""
             INSERT INTO prompt_bindings
             (id, workflow_id, node_key, slot, priority, is_required, enabled, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
         """, (bind_id, workflow_id, node_key, slot, priority,
               1 if is_required else 0, now, now))
-        conn.commit()
+        db.commit()
 
         return BindingEntry(
             id=bind_id,
@@ -213,23 +212,26 @@ class PromptBindingStore:
     def remove_binding(self, binding_id: str) -> bool:
         """移除绑定。"""
         db = self._get_db()
-        conn = db.get_connection()
-        cursor = conn.execute(
-            "DELETE FROM prompt_bindings WHERE id = ? AND is_required = 0",
+        existed = db.fetch_one(
+            "SELECT 1 FROM prompt_bindings WHERE id = ? AND is_required = 0",
             (binding_id,),
-        )
-        conn.commit()
-        return cursor.rowcount > 0
+        ) is not None
+        if existed:
+            db.execute(
+                "DELETE FROM prompt_bindings WHERE id = ? AND is_required = 0",
+                (binding_id,),
+            )
+            db.commit()
+        return existed
 
     def toggle_binding(self, binding_id: str, enabled: bool) -> bool:
         """切换绑定启用状态（广场中切换）。"""
         db = self._get_db()
-        conn = db.get_connection()
-        conn.execute(
+        db.execute(
             "UPDATE prompt_bindings SET enabled = ?, updated_at = ? WHERE id = ?",
-            (1 if enabled else 0, datetime.now().isoformat(), binding_id),
+            (1 if enabled else 0, utcnow_iso(), binding_id),
         )
-        conn.commit()
+        db.commit()
         return True
 
     # ─── 运行时组装 ───
@@ -272,40 +274,36 @@ class PromptBindingStore:
     def seed_builtin_workflows(self) -> None:
         """初始化内置工作流绑定。"""
         db = self._get_db()
-        conn = db.get_connection()
-
-        existing = conn.execute(
+        existing = db.fetch_one(
             "SELECT COUNT(*) AS c FROM prompt_workflows WHERE is_builtin = 1"
-        ).fetchone()
+        )
 
-        if existing["c"] > 0:
+        if existing and existing["c"] > 0:
             return
 
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
+        with db.transaction() as conn:
+            # 章节生成工作流
+            self._insert_workflow(conn, "chapter-generation", "章节生成工作流",
+                                  "AutoNovelGenerationWorkflow 的核心提示词组合", True, 0, now)
+            self._insert_binding(conn, "chapter-generation", "chapter-generation-main",
+                                 "system_main", 10, True, now)
+            self._insert_binding(conn, "chapter-generation", "anti-ai-behavior-protocol",
+                                 "system_rules", 20, False, now)
+            self._insert_binding(conn, "chapter-generation", "anti-ai-character-state-lock",
+                                 "system_lock", 30, False, now)
+            self._insert_binding(conn, "chapter-generation", "beat-focus-instructions",
+                                 "user_beat", 10, False, now)
 
-        # 章节生成工作流
-        self._insert_workflow(conn, "chapter-generation", "章节生成工作流",
-                              "AutoNovelGenerationWorkflow 的核心提示词组合", True, 0, now)
-        self._insert_binding(conn, "chapter-generation", "chapter-generation-main",
-                             "system_main", 10, True, now)
-        self._insert_binding(conn, "chapter-generation", "anti-ai-behavior-protocol",
-                             "system_rules", 20, False, now)
-        self._insert_binding(conn, "chapter-generation", "anti-ai-character-state-lock",
-                             "system_lock", 30, False, now)
-        self._insert_binding(conn, "chapter-generation", "beat-focus-instructions",
-                             "user_beat", 10, False, now)
+            # Bible 生成工作流
+            self._insert_workflow(conn, "bible-generation", "Bible 生成工作流",
+                                  "世界观与人物设定的生成提示词组合", True, 1, now)
+            self._insert_binding(conn, "bible-generation", "bible-all",
+                                 "system_main", 10, True, now)
 
-        # Bible 生成工作流
-        self._insert_workflow(conn, "bible-generation", "Bible 生成工作流",
-                              "世界观与人物设定的生成提示词组合", True, 1, now)
-        self._insert_binding(conn, "bible-generation", "bible-all",
-                             "system_main", 10, True, now)
-
-        # 审计工作流
-        self._insert_workflow(conn, "chapter-audit", "章节审计工作流",
-                              "章后审计的提示词组合", True, 2, now)
-
-        conn.commit()
+            # 审计工作流
+            self._insert_workflow(conn, "chapter-audit", "章节审计工作流",
+                                  "章后审计的提示词组合", True, 2, now)
         logger.info("PromptBindingStore: 已初始化内置工作流绑定")
 
     @staticmethod

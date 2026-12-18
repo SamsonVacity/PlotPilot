@@ -4,6 +4,7 @@
 默认模型 ID / 本地路径由环境变量或用户在设置中填写，不在代码中写死。
 """
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import logging
 from datetime import datetime
@@ -95,7 +96,7 @@ class EmbeddingConfigService:
         ).fetchone()
         if row:
             return
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
         defaults = self._default_row_values()
         db.execute("""
             INSERT OR IGNORE INTO embedding_config
@@ -155,7 +156,7 @@ class EmbeddingConfigService:
         if not set_clauses:
             return self.get_config()
 
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
         set_clauses.append("updated_at = ?")
         params.append(now)
         params.append("default")  # WHERE id = ?

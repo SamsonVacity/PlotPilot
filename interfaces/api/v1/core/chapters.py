@@ -30,6 +30,7 @@ from application.world.services.knowledge_service import KnowledgeService
 from infrastructure.persistence.database.chapter_draft_repository import ChapterDraftRepository
 from application.paths import get_db_path
 from domain.shared.exceptions import EntityNotFoundError
+from domain.shared.time_utils import to_utc_iso
 logger = logging.getLogger(__name__)
 
 
@@ -353,8 +354,8 @@ async def get_chapter_review(
         return ChapterReviewResponse(
             status=review.status,
             memo=review.memo,
-            created_at=review.created_at.isoformat(),
-            updated_at=review.updated_at.isoformat()
+            created_at=to_utc_iso(review.created_at),
+            updated_at=to_utc_iso(review.updated_at)
         )
     except EntityNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -391,8 +392,8 @@ async def save_chapter_review(
         return ChapterReviewResponse(
             status=review.status,
             memo=review.memo,
-            created_at=review.created_at.isoformat(),
-            updated_at=review.updated_at.isoformat()
+            created_at=to_utc_iso(review.created_at),
+            updated_at=to_utc_iso(review.updated_at)
         )
     except EntityNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -552,7 +553,7 @@ async def save_chapter_draft(
         outline=record.outline,
         source=record.source,
         word_count=record.word_count,
-        created_at=record.created_at,
+        created_at=to_utc_iso(record.created_at),
     )
 
 
@@ -577,7 +578,7 @@ async def list_chapter_drafts(
             outline=r.outline,
             source=r.source,
             word_count=r.word_count,
-            created_at=r.created_at,
+            created_at=to_utc_iso(r.created_at),
         )
         for r in records
     ]

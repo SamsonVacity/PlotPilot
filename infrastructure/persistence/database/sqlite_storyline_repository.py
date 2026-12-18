@@ -1,5 +1,6 @@
 """SQLite 故事线仓储。"""
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import json
 import logging
@@ -13,6 +14,7 @@ from domain.novel.value_objects.storyline_milestone import StorylineMilestone
 from domain.novel.value_objects.storyline_status import StorylineStatus
 from domain.novel.value_objects.storyline_type import StorylineType
 from infrastructure.persistence.database.connection import DatabaseConnection
+from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
 
 logger = logging.getLogger(__name__)
 
@@ -34,36 +36,42 @@ def _decode_str_list(text: str) -> List[str]:
 class SqliteStorylineRepository(StorylineRepository):
     def __init__(self, db: DatabaseConnection):
         self.db = db
+        self._ensure_schema()
 
     def _conn(self):
         return self.db.get_connection()
 
+    def _ensure_schema(self) -> None:
+        """补齐 storylines 扩展列（启动期 DDL，需同步生效）。"""
+        with sqlite_writes_bypass_queue():
+            conn = self._conn()
+            cursor = conn.execute("PRAGMA table_info(storylines)")
+            columns = {row[1] for row in cursor.fetchall()}
+            if not columns:
+                return
+            alters = [
+                ("name", "ALTER TABLE storylines ADD COLUMN name TEXT DEFAULT ''"),
+                ("description", "ALTER TABLE storylines ADD COLUMN description TEXT DEFAULT ''"),
+                ("last_active_chapter", "ALTER TABLE storylines ADD COLUMN last_active_chapter INTEGER DEFAULT 0"),
+                ("progress_summary", "ALTER TABLE storylines ADD COLUMN progress_summary TEXT DEFAULT ''"),
+                ("role", "ALTER TABLE storylines ADD COLUMN role TEXT DEFAULT 'main'"),
+                ("parent_id", "ALTER TABLE storylines ADD COLUMN parent_id TEXT"),
+                ("chapter_weight", "ALTER TABLE storylines ADD COLUMN chapter_weight REAL DEFAULT 1.0"),
+            ]
+            changed = False
+            for col, sql in alters:
+                if col not in columns:
+                    conn.execute(sql)
+                    changed = True
+            if changed:
+                conn.commit()
+
     def _now(self) -> str:
-        return datetime.utcnow().isoformat()
+        return utcnow_iso()
 
     def save(self, storyline: Storyline) -> None:
         now = self._now()
-        conn = self._conn()
-        try:
-            # Check if we need to add new columns
-            cursor = conn.execute("PRAGMA table_info(storylines)")
-            columns = {row[1] for row in cursor.fetchall()}
-
-            if 'name' not in columns:
-                conn.execute("ALTER TABLE storylines ADD COLUMN name TEXT DEFAULT ''")
-            if 'description' not in columns:
-                conn.execute("ALTER TABLE storylines ADD COLUMN description TEXT DEFAULT ''")
-            if 'last_active_chapter' not in columns:
-                conn.execute("ALTER TABLE storylines ADD COLUMN last_active_chapter INTEGER DEFAULT 0")
-            if 'progress_summary' not in columns:
-                conn.execute("ALTER TABLE storylines ADD COLUMN progress_summary TEXT DEFAULT ''")
-            if 'role' not in columns:
-                conn.execute("ALTER TABLE storylines ADD COLUMN role TEXT DEFAULT 'main'")
-            if 'parent_id' not in columns:
-                conn.execute("ALTER TABLE storylines ADD COLUMN parent_id TEXT")
-            if 'chapter_weight' not in columns:
-                conn.execute("ALTER TABLE storylines ADD COLUMN chapter_weight REAL DEFAULT 1.0")
-
+        with self.db.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO storylines (
@@ -137,10 +145,6 @@ class SqliteStorylineRepository(StorylineRepository):
                         _encode_str_list(m.triggers),
                     ),
                 )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
 
     def get_by_id(self, storyline_id: str) -> Optional[Storyline]:
         row = self.db.fetch_one(
@@ -209,11 +213,6 @@ class SqliteStorylineRepository(StorylineRepository):
         )
 
     def delete(self, storyline_id: str) -> None:
-        conn = self._conn()
-        try:
+        with self.db.transaction() as conn:
             conn.execute("DELETE FROM storyline_milestones WHERE storyline_id = ?", (storyline_id,))
             conn.execute("DELETE FROM storylines WHERE id = ?", (storyline_id,))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise

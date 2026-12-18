@@ -146,6 +146,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { ref, watch } from 'vue'
 import { useMessage, useDialog } from 'naive-ui'
 import { snapshotApi, type UnifiedSnapshot } from '@/api/snapshot'
@@ -169,7 +170,7 @@ const rollingBack = ref(false)
 
 function formatTime(timestamp: string | null): string {
   if (!timestamp) return ''
-  const date = new Date(timestamp)
+  const date = parseServerDate(timestamp)
   return date.toLocaleString('zh-CN')
 }
 

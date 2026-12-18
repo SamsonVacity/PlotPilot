@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 from uuid import uuid4
 
+from domain.shared.time_utils import to_utc_iso
 from application.audit.dtos.macro_refactor_dto import LogicBreakpoint
 from application.audit.services.macro_refactor_scanner import MacroRefactorScanner
 from infrastructure.persistence.database.connection import DatabaseConnection
@@ -122,7 +123,7 @@ class MacroDiagnosisResult:
             "breakpoint_count": len(self.breakpoints),
             "status": self.status,
             "error_message": self.error_message,
-            "created_at": self.created_at.isoformat() if self.created_at else None
+            "created_at": to_utc_iso(self.created_at) if self.created_at else None
         }
 
 

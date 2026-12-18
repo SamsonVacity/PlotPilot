@@ -41,9 +41,8 @@ class SqliteBeatSheetRepository(BeatSheetRepository):
             "updated_at": beat_sheet.updated_at.isoformat(),
         }
 
-        conn = self.db.get_connection()
         payload = json.dumps(data)
-        conn.execute(
+        self.db.execute(
             """
             INSERT INTO beat_sheets (id, chapter_id, data)
             VALUES (?, ?, ?)
@@ -54,7 +53,6 @@ class SqliteBeatSheetRepository(BeatSheetRepository):
             """,
             (beat_sheet.id, beat_sheet.chapter_id, payload),
         )
-        conn.commit()
 
     async def get_by_chapter_id(self, chapter_id: str) -> Optional[BeatSheet]:
         """根据章节 ID 获取节拍表"""
@@ -95,15 +93,13 @@ class SqliteBeatSheetRepository(BeatSheetRepository):
 
     async def delete_by_chapter_id(self, chapter_id: str) -> None:
         """删除章节的节拍表"""
-        conn = self.db.get_connection()
-        conn.execute(
+        self.db.execute(
             """
             DELETE FROM beat_sheets
             WHERE chapter_id = ?
             """,
             (chapter_id,)
         )
-        conn.commit()
 
     async def exists(self, chapter_id: str) -> bool:
         """检查章节是否已有节拍表"""

@@ -1,3 +1,4 @@
+from domain.shared.time_utils import utcnow_iso
 import re
 import uuid
 import logging
@@ -546,7 +547,7 @@ class StateUpdater:
                             char_id,
                             'appears',
                             importance,
-                            datetime.now().isoformat()
+                            utcnow_iso()
                         )
                     )
                     inserted_count += 1

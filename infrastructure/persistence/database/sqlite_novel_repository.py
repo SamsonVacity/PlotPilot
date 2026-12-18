@@ -1,4 +1,5 @@
 """SQLite Novel Repository 实现"""
+from domain.shared.time_utils import utcnow_iso
 import logging
 import json
 import sqlite3
@@ -78,7 +79,7 @@ class SqliteNovelRepository(NovelRepository):
                 generation_prefs_json = excluded.generation_prefs_json,
                 updated_at = excluded.updated_at
         """
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         novel_id = novel.novel_id.value if hasattr(novel, 'novel_id') else novel.id
         slug = novel_id
         premise = getattr(novel, 'premise', '')
@@ -151,7 +152,7 @@ class SqliteNovelRepository(NovelRepository):
             now,
             now
         ))
-        self.db.get_connection().commit()
+        self.db.commit()
 
     async def async_save(self, novel: Novel) -> None:
         """异步保存小说（守护进程使用）"""
@@ -190,7 +191,7 @@ class SqliteNovelRepository(NovelRepository):
                 processed[key] = value
 
         # 始终更新 updated_at
-        processed["updated_at"] = datetime.utcnow().isoformat()
+        processed["updated_at"] = utcnow_iso()
 
         # 构建 UPDATE SQL
         set_clauses = [f"{key} = ?" for key in processed.keys()]
@@ -199,7 +200,7 @@ class SqliteNovelRepository(NovelRepository):
 
         sql = f"UPDATE novels SET {', '.join(set_clauses)} WHERE id = ?"
         self.db.execute(sql, tuple(values))
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def get_by_id(self, novel_id: NovelId) -> Optional[Novel]:
         """根据 ID 获取小说"""
@@ -367,7 +368,7 @@ class SqliteNovelRepository(NovelRepository):
         """删除小说（级联删除所有关联数据）"""
         sql = "DELETE FROM novels WHERE id = ?"
         self.db.execute(sql, (novel_id.value,))
-        self.db.get_connection().commit()
+        self.db.commit()
         logger.info(f"Deleted novel: {novel_id.value}")
 
     def exists(self, novel_id: NovelId) -> bool:

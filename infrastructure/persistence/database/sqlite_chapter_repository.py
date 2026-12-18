@@ -1,4 +1,5 @@
 """SQLite Chapter Repository 实现"""
+from domain.shared.time_utils import utcnow_iso
 import logging
 import sqlite3
 from typing import Optional, List
@@ -40,7 +41,7 @@ class SqliteChapterRepository(ChapterRepository):
                 generation_hint = excluded.generation_hint,
                 updated_at = excluded.updated_at
         """
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         chapter_id = chapter.id.value if hasattr(chapter.id, 'value') else chapter.id
         novel_id = chapter.novel_id.value if hasattr(chapter.novel_id, 'value') else chapter.novel_id
         status = chapter.status.value if hasattr(chapter.status, 'value') else chapter.status
@@ -130,7 +131,7 @@ class SqliteChapterRepository(ChapterRepository):
         novel_id = chapter.novel_id.value if hasattr(chapter.novel_id, 'value') else chapter.novel_id
         deleted_number = chapter.number
         cid = chapter_id.value
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
 
         with self.db.transaction() as conn:
             conn.execute("PRAGMA foreign_keys = OFF")
@@ -592,9 +593,9 @@ class SqliteChapterRepository(ChapterRepository):
             SET tension_score = ?, updated_at = ?
             WHERE novel_id = ? AND number = ?
         """
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         self.db.execute(sql, (score, now, novel_id, chapter_number))
-        self.db.get_connection().commit()
+        self.db.commit()
         logger.info(f"Updated tension score for novel {novel_id} chapter {chapter_number}: {score}")
 
     def _row_to_chapter(self, row: dict) -> Chapter:
@@ -606,7 +607,7 @@ class SqliteChapterRepository(ChapterRepository):
             status = ChapterStatus(raw_status)
         except ValueError:
             status = ChapterStatus.DRAFT
-        return Chapter(
+        chapter = Chapter(
             id=row['id'],
             novel_id=NovelId(row['novel_id']),
             number=row['number'],
@@ -620,3 +621,18 @@ class SqliteChapterRepository(ChapterRepository):
             pacing_tension=row.get('pacing_tension', 50.0),
             generation_hint=row.get('generation_hint', '') or '',
         )
+        # 把 DB 中的真实时间带回实体（BaseEntity 默认是构造时刻），供 ChapterDTO 输出
+        from domain.shared.time_utils import to_utc_iso
+
+        for attr in ('created_at', 'updated_at'):
+            raw = row.get(attr)
+            if raw:
+                try:
+                    dt = datetime.fromisoformat(to_utc_iso(raw).replace('Z', '+00:00'))
+                    # 实体时间统一为 naive UTC，与 BaseEntity 默认值一致
+                    if dt.tzinfo is not None:
+                        dt = dt.replace(tzinfo=None)
+                    setattr(chapter, attr, dt)
+                except ValueError:
+                    pass
+        return chapter

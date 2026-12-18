@@ -45,6 +45,25 @@ def _make_db():
 
     class _DB:
         def get_connection(self): return conn
+        def execute(self, sql, params=()):
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur
+        def commit(self):
+            conn.commit()
+        def transaction(self):
+            import contextlib
+
+            @contextlib.contextmanager
+            def _tx():
+                try:
+                    yield conn
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+
+            return _tx()
         def fetch_one(self, sql, params=()):
             cur = conn.execute(sql, params)
             row = cur.fetchone()

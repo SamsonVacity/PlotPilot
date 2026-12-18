@@ -1,4 +1,5 @@
 from __future__ import annotations
+from domain.shared.time_utils import utcnow
 
 import json
 import logging
@@ -16,6 +17,8 @@ from application.ai.llm_control_service import (
     LLMProfile,
     LLMTestResult,
     LLMControlService,
+    cdzl_console_url,
+    cdzl_gateway_base_url,
 )
 from infrastructure.ai.provider_factory import LLMProviderFactory
 from infrastructure.ai.url_utils import normalize_openai_base_url
@@ -45,6 +48,13 @@ class ModelItem(BaseModel):
     id: str = ''
     name: str = ''
     owned_by: str = ''
+    # ── 以下为「模型管理」元数据（超导智联网关会随 /v1/models 一并返回，其他网关缺省为空）──
+    type: str = ''
+    context_window: Optional[int] = None
+    max_output: Optional[int] = None
+    support_stream: Optional[bool] = None
+    description: str = ''
+    pricing: Optional[Dict[str, Any]] = None
 
 
 class ModelListResponse(BaseModel):
@@ -79,8 +89,23 @@ def _openai_compatible_models_base(base_url: str) -> str:
     ).rstrip('/')
 
 
+def _optional_positive_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
 def _normalize_model_items(data: Dict[str, Any]) -> List[ModelItem]:
-    """将不同网关的 /models 响应统一为 ModelItem 列表。"""
+    """将不同网关的 /models 响应统一为 ModelItem 列表。
+
+    超导智联等自带「模型管理」的网关会在每个条目里附带
+    type / context_window / max_output / support_stream / description / pricing，
+    这里一并解析（缺失时保持为空，不影响普通 OpenAI 兼容网关）。
+    """
     items: List[ModelItem] = []
     raw_list = data.get('data', [])
     if not isinstance(raw_list, list):
@@ -88,10 +113,27 @@ def _normalize_model_items(data: Dict[str, Any]) -> List[ModelItem]:
     for entry in raw_list:
         if not isinstance(entry, dict):
             continue
+        model_id = str(entry.get('id', ''))
+        pricing = entry.get('pricing')
+        if not isinstance(pricing, dict) or not pricing:
+            pricing = None
+        support_stream = entry.get('support_stream')
+        if support_stream is None:
+            support_stream = entry.get('supportStream')
         items.append(ModelItem(
-            id=str(entry.get('id', '')),
-            name=str(entry.get('id', '')),  # 多数网关不返回 name，回退到 id
+            id=model_id,
+            name=str(entry.get('name') or model_id),  # 多数网关不返回 name，回退到 id
             owned_by=str(entry.get('owned_by', '')),
+            type=str(entry.get('type') or ''),
+            context_window=_optional_positive_int(
+                entry.get('context_window') if entry.get('context_window') is not None else entry.get('contextWindow')
+            ),
+            max_output=_optional_positive_int(
+                entry.get('max_output') if entry.get('max_output') is not None else entry.get('maxOutput')
+            ),
+            support_stream=bool(support_stream) if support_stream is not None else None,
+            description=str(entry.get('description') or ''),
+            pricing=pricing,
         ))
     return items
 
@@ -209,6 +251,8 @@ async def save_llm_control_panel(config: LLMControlConfig) -> LLMControlPanelDat
         config=saved,
         presets=_service.get_presets(),
         runtime=_service.get_runtime_summary(saved),
+        cdzl_gateway_url=cdzl_gateway_base_url(),
+        cdzl_console_url=cdzl_console_url(),
     )
 
 
@@ -450,7 +494,7 @@ async def export_prompts() -> Dict[str, Any]:
         "_meta": {
             "version": "1.0.2",
             "description": "PlotPilot 提示词导出",
-            "exported_at": datetime.now().isoformat(),
+            "exported_at": utcnow().isoformat(),
             "source": "prompt_plaza_export",
         },
         "categories": [
@@ -479,7 +523,7 @@ async def import_prompts(payload: ImportPayload) -> Dict[str, Any]:
     if not raw_prompts:
         raise HTTPException(status_code=400, detail="导入数据为空：缺少 prompts 数组")
 
-    now = datetime.now().isoformat()
+    now = utcnow().isoformat()
     created_count = 0
     updated_count = 0
     skipped_count = 0

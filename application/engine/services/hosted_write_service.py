@@ -47,7 +47,9 @@ class HostedWriteService:
                 )
 
         try:
-            asyncio.create_task(_run())
+            from application.core.background_tasks import spawn
+
+            spawn(_run(), name=f"chapter-aftermath:{novel_id}:{chapter_number}")
         except Exception as e:
             logger.warning("托管章后管线未调度: %s", e)
 
@@ -148,7 +150,7 @@ class HostedWriteService:
                             logger.info(f"  章节 {n} 创建成功")
                             self._schedule_chapter_aftermath(novel_id, n, content)
                             yield {"type": "saved", "chapter": n, "ok": True, "created": True}
-                        except (ValueError, Exception) as create_ex:
+                        except Exception as create_ex:
                             logger.error(f"  × 创建章节 {n} 失败: {type(create_ex).__name__}: {create_ex}")
                             yield {
                                 "type": "saved",

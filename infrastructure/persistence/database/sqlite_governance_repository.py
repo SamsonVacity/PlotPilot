@@ -10,6 +10,7 @@ from application.governance.models import (
     NarrativeContract,
 )
 from infrastructure.persistence.database.connection import DatabaseConnection
+from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
 
 
 def _json(data: Any) -> str:
@@ -31,13 +32,10 @@ class SqliteGovernanceRepository:
         self.ensure_schema()
 
     def _execute_write(self, sql: str, params: tuple = ()) -> None:
-        conn = self.db.get_connection()
-        conn.execute(sql, params)
-        conn.commit()
+        self.db.execute(sql, params)
 
     def ensure_schema(self) -> None:
-        conn = self.db.get_connection()
-        conn.execute(
+        ddl_statements = [
             """
             CREATE TABLE IF NOT EXISTS narrative_contracts (
                 novel_id TEXT PRIMARY KEY,
@@ -48,9 +46,7 @@ class SqliteGovernanceRepository:
                 reveal_budget_json TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
-            """
-        )
-        conn.execute(
+            """,
             """
             CREATE TABLE IF NOT EXISTS canonical_storylines (
                 canonical_id TEXT PRIMARY KEY,
@@ -67,9 +63,7 @@ class SqliteGovernanceRepository:
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(novel_id, canonical_key)
             )
-            """
-        )
-        conn.execute(
+            """,
             """
             CREATE TABLE IF NOT EXISTS governance_reports (
                 report_id TEXT PRIMARY KEY,
@@ -83,9 +77,7 @@ class SqliteGovernanceRepository:
                 review_status TEXT NOT NULL DEFAULT 'open',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
-            """
-        )
-        conn.execute(
+            """,
             """
             CREATE TABLE IF NOT EXISTS governance_events (
                 event_id TEXT PRIMARY KEY,
@@ -95,18 +87,15 @@ class SqliteGovernanceRepository:
                 payload_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_canonical_storylines_novel ON canonical_storylines(novel_id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_governance_reports_novel_chapter ON governance_reports(novel_id, chapter_number)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_governance_events_novel ON governance_events(novel_id, created_at)"
-        )
-        conn.commit()
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_canonical_storylines_novel ON canonical_storylines(novel_id)",
+            "CREATE INDEX IF NOT EXISTS idx_governance_reports_novel_chapter ON governance_reports(novel_id, chapter_number)",
+            "CREATE INDEX IF NOT EXISTS idx_governance_events_novel ON governance_events(novel_id, created_at)",
+        ]
+        with sqlite_writes_bypass_queue():
+            for sql in ddl_statements:
+                self.db.execute(sql)
+            self.db.commit()
 
     def get_contract(self, novel_id: str) -> NarrativeContract | None:
         row = self.db.fetch_one("SELECT * FROM narrative_contracts WHERE novel_id = ?", (novel_id,))

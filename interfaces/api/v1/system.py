@@ -48,12 +48,38 @@ _install_status: dict = {
 }
 
 
+_LOOPBACK_HOSTS = ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost")
+
+
+def _is_loopback(host: str) -> bool:
+    return (host or "").strip().lower() in _LOOPBACK_HOSTS
+
+
 def _assert_localhost(request: Request) -> None:
-    """仅允许本机访问"""
+    """仅允许本机直连访问。
+
+    同机反向代理会把外网请求也伪装成 client.host=127.0.0.1，
+    因此若代理带了转发头（X-Forwarded-For / X-Real-IP / Forwarded），
+    还要确认代理声明的真实客户端地址是回环地址。
+    """
     if not request.client:
         raise HTTPException(status_code=403, detail="Forbidden")
-    host = request.client.host or ""
-    if host not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+    if not _is_loopback(request.client.host or ""):
+        raise HTTPException(status_code=403, detail="Only localhost access allowed")
+
+    forwarded = ""
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        forwarded = xff.split(",")[0].strip()
+    if not forwarded:
+        forwarded = (request.headers.get("x-real-ip") or "").strip()
+    if not forwarded:
+        fwd = request.headers.get("forwarded", "")
+        for part in fwd.split(";"):
+            if part.strip().lower().startswith("for="):
+                forwarded = part.split("=", 1)[1].strip().strip('"')
+                break
+    if forwarded and not _is_loopback(forwarded):
         raise HTTPException(status_code=403, detail="Only localhost access allowed")
 
 
@@ -280,7 +306,20 @@ async def install_extensions(request: Request):
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
                 )
                 proc.communicate(timeout=300)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                yield f"data: {json.dumps({'type': 'warn', 'message': 'pip 升级超时，已终止子进程并跳过'}, ensure_ascii=False)}\n\n"
             except Exception as e:
+                try:
+                    if "proc" in locals():
+                        proc.kill()
+                        proc.wait(timeout=5)
+                except Exception:
+                    pass
                 yield f"data: {json.dumps({'type': 'warn', 'message': f'pip 升级跳过: {e}'}, ensure_ascii=False)}\n\n"
 
             _install_status["progress_msg"] = "正在下载扩展包..."
@@ -392,6 +431,12 @@ async def install_extensions(request: Request):
         finally:
             _install_status["running"] = False
             _install_status["progress_msg"] = ""
+            # 必须释放：旧版只重置了状态没 release，锁永久占用，
+            # 进程生命周期内第二次安装必然 acquire 超时失败。
+            try:
+                _install_lock.release()
+            except RuntimeError:
+                pass
 
     return StreamingResponse(
         _generate_events(),

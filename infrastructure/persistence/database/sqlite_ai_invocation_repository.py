@@ -765,26 +765,28 @@ class SqliteVariableHubRepository:
         self._db = db
 
     @staticmethod
-    def _next_binding_set_identity(conn, binding_set_id: str, node_key: str, direction: str) -> tuple[int, int]:
-        existing = conn.execute(
+    def _next_binding_set_identity(db, binding_set_id: str, node_key: str, direction: str) -> tuple[int, int]:
+        # 读操作必须走 DatabaseConnection（非 writer 线程上 transaction() 内的
+        # TxnCollectingConnection 只收集写语句，SELECT 会得到空结果）
+        existing = db.fetch_one(
             """
             SELECT version_number, is_active
             FROM cpms_variable_binding_sets
             WHERE id = ?
             """,
             (binding_set_id,),
-        ).fetchone()
+        )
         if existing is not None:
             return int(existing["version_number"] or 1), int(existing["is_active"] or 0)
 
-        rows = conn.execute(
+        rows = db.fetch_all(
             """
             SELECT version_number, is_active
             FROM cpms_variable_binding_sets
             WHERE node_key = ? AND direction = ?
             """,
             (node_key, direction),
-        ).fetchall()
+        )
         if not rows:
             return 1, 1
 
@@ -811,13 +813,13 @@ class SqliteVariableHubRepository:
     ) -> None:
         if not binding_set_id:
             return
+        version_number, is_active = self._next_binding_set_identity(
+            self._db,
+            binding_set_id,
+            node_key,
+            direction,
+        )
         with self._db.transaction() as conn:
-            version_number, is_active = self._next_binding_set_identity(
-                conn,
-                binding_set_id,
-                node_key,
-                direction,
-            )
             aliases = {binding.alias for binding in bindings}
             if aliases:
                 placeholders = ",".join("?" for _ in aliases)
@@ -1041,8 +1043,6 @@ class SqliteVariableHubRepository:
         )
 
     def set_value(self, value: VariableValue | VariableWrite) -> VariableValue | None:
-        from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
-
         if isinstance(value, VariableValue):
             write = VariableWrite(
                 key=value.key,
@@ -1069,7 +1069,7 @@ class SqliteVariableHubRepository:
         )
         version = int(existing["version_number"] or 0) + 1 if existing else 1
         value_id = _new_id("var_value")
-        with sqlite_writes_bypass_queue(), self._db.transaction() as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO variable_definitions (

@@ -7,6 +7,7 @@ from domain.novel.entities.timeline_registry import TimelineRegistry
 from domain.novel.value_objects.novel_id import NovelId
 from domain.novel.value_objects.timeline_event import TimelineEvent
 from infrastructure.persistence.database.connection import DatabaseConnection
+from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
 
 logger = logging.getLogger(__name__)
 
@@ -22,16 +23,16 @@ class SqliteTimelineRepository(TimelineRepository):
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        """确保表存在"""
-        self.db.execute("""
-            CREATE TABLE IF NOT EXISTS timeline_registries (
-                novel_id TEXT PRIMARY KEY,
-                data JSON NOT NULL,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        conn = self.db.get_connection()
-        conn.commit()
+        """确保表存在（启动期 DDL，同步生效）"""
+        with sqlite_writes_bypass_queue():
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS timeline_registries (
+                    novel_id TEXT PRIMARY KEY,
+                    data JSON NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            self.db.commit()
 
     def save(self, registry: TimelineRegistry) -> None:
         """保存时间线注册表"""
@@ -50,12 +51,10 @@ class SqliteTimelineRepository(TimelineRepository):
             ]
         }
 
-        conn = self.db.get_connection()
-        conn.execute(
+        self.db.execute(
             "INSERT OR REPLACE INTO timeline_registries (novel_id, data, updated_at) VALUES (?, json(?), CURRENT_TIMESTAMP)",
             (registry.novel_id.value, json.dumps(data))
         )
-        conn.commit()
         logger.debug(f"Saved TimelineRegistry for novel {registry.novel_id.value}")
 
     def get_by_novel_id(self, novel_id: NovelId) -> Optional[TimelineRegistry]:
@@ -88,10 +87,8 @@ class SqliteTimelineRepository(TimelineRepository):
 
     def delete(self, novel_id: NovelId) -> None:
         """删除时间线注册表"""
-        conn = self.db.get_connection()
-        conn.execute(
+        self.db.execute(
             "DELETE FROM timeline_registries WHERE novel_id = ?",
             (novel_id.value,)
         )
-        conn.commit()
         logger.debug(f"Deleted TimelineRegistry for novel {novel_id.value}")

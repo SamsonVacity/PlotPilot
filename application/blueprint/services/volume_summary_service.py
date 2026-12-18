@@ -14,6 +14,7 @@
 - 提供不可撼动的时空与逻辑基石
 - 防止大模型出现"死人复活"、"时间倒流"等低级 Bug
 """
+from domain.shared.time_utils import utcnow_iso
 import logging
 from typing import Dict, List, Optional, Any
 from dataclasses import dataclass, field
@@ -170,7 +171,7 @@ class VolumeSummaryService:
             # 保存摘要到节点
             act_node.metadata = act_node.metadata or {}
             act_node.metadata["summary"] = summary
-            act_node.metadata["summary_generated_at"] = datetime.now().isoformat()
+            act_node.metadata["summary_generated_at"] = utcnow_iso()
             await self.story_node_repo.update(act_node)
             
             logger.info(f"[VolumeSummaryService] 幕摘要生成成功: {act_node.title} ({len(summary)} 字)")
@@ -248,7 +249,7 @@ class VolumeSummaryService:
             # 保存到卷节点
             volume_node.metadata = volume_node.metadata or {}
             volume_node.metadata["summary"] = summary
-            volume_node.metadata["summary_generated_at"] = datetime.now().isoformat()
+            volume_node.metadata["summary_generated_at"] = utcnow_iso()
             await self.story_node_repo.update(volume_node)
             
             logger.info(f"[VolumeSummaryService] 卷摘要生成成功: {volume_node.title} ({len(summary)} 字)")
@@ -313,7 +314,7 @@ class VolumeSummaryService:
             # 保存
             part_node.metadata = part_node.metadata or {}
             part_node.metadata["summary"] = summary
-            part_node.metadata["summary_generated_at"] = datetime.now().isoformat()
+            part_node.metadata["summary_generated_at"] = utcnow_iso()
             await self.story_node_repo.update(part_node)
             
             logger.info(f"[VolumeSummaryService] 部摘要生成成功: {part_node.title}")
@@ -607,7 +608,7 @@ class VolumeSummaryService:
             # 保存
             volume_node.metadata = volume_node.metadata or {}
             volume_node.metadata["summary"] = summary
-            volume_node.metadata["summary_generated_at"] = datetime.now().isoformat()
+            volume_node.metadata["summary_generated_at"] = utcnow_iso()
             await self.story_node_repo.update(volume_node)
             
             return SummaryResult(

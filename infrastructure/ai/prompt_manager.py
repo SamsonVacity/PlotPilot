@@ -12,6 +12,7 @@
   prompt_templates (1) ──→ (N) prompt_nodes (1) ──→ (N) prompt_versions
 """
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import json
 import logging
@@ -332,7 +333,6 @@ class PromptManager:
     def _do_ensure_seeded(self) -> bool:
         """ensure_seeded 的实际实现（已在锁内调用）。"""
         db = self._get_db()
-        conn = db.get_connection()
 
         from infrastructure.ai.prompt_seed.loader import load_seed_bundle
 
@@ -350,13 +350,13 @@ class PromptManager:
         prompts = seed_data.get("prompts", [])
 
         # 检查是否已有内置模板包
-        row = conn.execute(
+        row = db.fetch_one(
             "SELECT id, metadata FROM prompt_templates WHERE is_builtin=1 LIMIT 1"
-        ).fetchone()
+        )
 
         if not row:
             # 首次导入：完整初始化
-            return self._do_full_seed(conn, seed_data, meta)
+            return self._do_full_seed(db, seed_data, meta)
 
         # 已有种子，检查版本
         template_id = row["id"]
@@ -369,10 +369,9 @@ class PromptManager:
         existing_version = existing_meta.get("version", "")
 
         if existing_version == seed_version:
-            repaired = self._repair_corrupt_builtin_versions(conn, prompts)
-            added = self._insert_missing_builtin_nodes(conn, template_id, prompts)
+            repaired = self._repair_corrupt_builtin_versions(db, prompts)
+            added = self._insert_missing_builtin_nodes(db, template_id, prompts)
             if repaired or added:
-                conn.commit()
                 logger.warning(
                     "PromptManager: 同版本种子修复完成，修复 %d 个疑似乱码节点，补齐 %d 个缺失节点",
                     repaired,
@@ -387,22 +386,22 @@ class PromptManager:
             "PromptManager: 检测到种子更新 %s → %s，开始增量同步...",
             existing_version, seed_version
         )
-        return self._do_incremental_update(conn, seed_data, meta, template_id)
+        return self._do_incremental_update(db, seed_data, meta, template_id)
 
-    def _repair_corrupt_builtin_versions(self, conn, prompts: List[Dict]) -> int:
+    def _repair_corrupt_builtin_versions(self, db, prompts: List[Dict]) -> int:
         """Repair built-in system versions when the seed body is newer than DB."""
         from infrastructure.ai.prompt_seed.normalize import normalize_prompt_record
 
-        repaired = 0
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
         by_key = {str(p.get("id") or ""): p for p in prompts if p.get("id")}
-        rows = conn.execute("""
+        rows = db.fetch_all("""
             SELECT n.id AS node_id, n.node_key, v.id AS version_id,
                    v.system_prompt, v.user_template, v.created_by
             FROM prompt_nodes n
             INNER JOIN prompt_versions v ON n.active_version_id = v.id
             WHERE n.is_builtin = 1
-        """).fetchall()
+        """)
+        repairs = []
         for row in rows:
             if row["created_by"] == "user":
                 continue
@@ -422,11 +421,14 @@ class PromptManager:
                 or old_user != new_user
             ):
                 continue
-            self._overwrite_system_version(conn, row["node_id"], row["version_id"], seed_norm, now)
-            repaired += 1
-        return repaired
+            repairs.append((row["node_id"], row["version_id"], seed_norm))
+        if repairs:
+            with db.transaction() as conn:
+                for node_id, version_id, seed_norm in repairs:
+                    self._overwrite_system_version(conn, node_id, version_id, seed_norm, now)
+        return len(repairs)
 
-    def _insert_missing_builtin_nodes(self, conn, template_id: str, prompts: List[Dict]) -> int:
+    def _insert_missing_builtin_nodes(self, db, template_id: str, prompts: List[Dict]) -> int:
         """Insert seed nodes missing from an existing same-version builtin bundle.
 
         Older local databases can have bundle metadata already set to the current
@@ -434,23 +436,25 @@ class PromptManager:
         pure version check would skip seeding and runtime contracts would fail
         with "CPMS node is not published".
         """
-        existing_rows = conn.execute(
+        existing_rows = db.fetch_all(
             "SELECT node_key FROM prompt_nodes WHERE template_id = ?",
             (template_id,),
-        ).fetchall()
+        )
         existing_keys = {str(row["node_key"]) for row in existing_rows}
-        now = datetime.now().isoformat()
-        added = 0
+        now = utcnow_iso()
+        missing = []
         for idx, prompt in enumerate(prompts):
             node_key = str(prompt.get("id") or f"node-{idx}")
             if node_key in existing_keys:
                 continue
-            self._insert_node(conn, template_id, idx, prompt, now)
             existing_keys.add(node_key)
-            added += 1
-        if added:
-            logger.info("PromptManager: 同版本种子补齐 %d 个缺失内置节点", added)
-        return added
+            missing.append((idx, prompt))
+        if missing:
+            with db.transaction() as conn:
+                for idx, prompt in missing:
+                    self._insert_node(conn, template_id, idx, prompt, now)
+            logger.info("PromptManager: 同版本种子补齐 %d 个缺失内置节点", len(missing))
+        return len(missing)
 
     @staticmethod
     def _looks_like_mojibake(text: str) -> bool:
@@ -462,76 +466,83 @@ class PromptManager:
             return True
         return text.count("??") >= 2
 
-    def _do_full_seed(self, conn, seed_data: Dict, meta: Dict) -> bool:
+    def _do_full_seed(self, db, seed_data: Dict, meta: Dict) -> bool:
         """完整导入种子（首次启动）。"""
         template_id = _uid()
-        now = datetime.now().isoformat()
-
-        # 创建内置模板包
-        conn.execute("""
-            INSERT INTO prompt_templates
-            (id, name, description, category, version, author, icon, color, is_builtin, metadata, created_at, updated_at)
-            VALUES (?, ?, ?, 'builtin', ?, ?, '🏗️', '#4f46e5', 1, ?, ?, ?)
-        """, (
-            template_id,
-            meta.get("name", "PlotPilot 内置"),
-            meta.get("description", ""),
-            meta.get("version", "1.0.0"),
-            meta.get("author", "PlotPilot Team"),
-            json.dumps(meta, ensure_ascii=False),
-            now, now,
-        ))
-
-        # 批量插入节点和初始版本
+        now = utcnow_iso()
         prompts = seed_data.get("prompts", [])
-        for idx, p in enumerate(prompts):
-            self._insert_node(conn, template_id, idx, p, now)
 
-        conn.commit()
+        with db.transaction() as conn:
+            # 创建内置模板包
+            conn.execute("""
+                INSERT INTO prompt_templates
+                (id, name, description, category, version, author, icon, color, is_builtin, metadata, created_at, updated_at)
+                VALUES (?, ?, ?, 'builtin', ?, ?, '🏗️', '#4f46e5', 1, ?, ?, ?)
+            """, (
+                template_id,
+                meta.get("name", "PlotPilot 内置"),
+                meta.get("description", ""),
+                meta.get("version", "1.0.0"),
+                meta.get("author", "PlotPilot Team"),
+                json.dumps(meta, ensure_ascii=False),
+                now, now,
+            ))
+
+            # 批量插入节点和初始版本
+            for idx, p in enumerate(prompts):
+                self._insert_node(conn, template_id, idx, p, now)
+
         self._seeded = True
         logger.info("PromptManager: 已导入 %d 个内置提示词种子", len(prompts))
         return True
 
     def _do_incremental_update(
-        self, conn, seed_data: Dict, meta: Dict, template_id: str
+        self, db, seed_data: Dict, meta: Dict, template_id: str
     ) -> bool:
         """增量更新种子（已有用户数据）。"""
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
         prompts = seed_data.get("prompts", [])
         updated_count = 0
         added_count = 0
         preserved_count = 0
 
         # 获取已存在的节点信息
-        existing_nodes = conn.execute(
+        existing_nodes = db.fetch_all(
             "SELECT id, node_key FROM prompt_nodes WHERE template_id = ?",
             (template_id,)
-        ).fetchall()
+        )
         existing_keys = {r["node_key"]: r["id"] for r in existing_nodes}
+
+        missing = []
+        for idx, p in enumerate(prompts):
+            node_key = p.get("id", f"node-{idx}")
+            if node_key not in existing_keys:
+                missing.append((idx, p))
+
+        if missing:
+            with db.transaction() as conn:
+                for idx, p in missing:
+                    self._insert_node(conn, template_id, idx, p, now)
+            added_count = len(missing)
 
         for idx, p in enumerate(prompts):
             node_key = p.get("id", f"node-{idx}")
-
             if node_key not in existing_keys:
-                # 新增的提示词，直接插入
-                self._insert_node(conn, template_id, idx, p, now)
-                added_count += 1
+                continue
+            node_id = existing_keys[node_key]
+            if self._should_update_node(db, node_id, p, now):
+                updated_count += 1
             else:
-                # 已存在的提示词，检查是否需要更新
-                node_id = existing_keys[node_key]
-                if self._should_update_node(conn, node_id, p, now):
-                    updated_count += 1
-                else:
-                    preserved_count += 1
+                preserved_count += 1
 
         # 更新模板包的版本信息
-        conn.execute("""
+        db.execute("""
             UPDATE prompt_templates
             SET version = ?, metadata = ?, updated_at = ?
             WHERE id = ?
         """, (meta.get("version", "1.0.0"), json.dumps(meta, ensure_ascii=False), now, template_id))
+        db.commit()
 
-        conn.commit()
         self._seeded = True
         logger.info(
             "PromptManager: 增量同步完成 - 新增 %d，更新 %d，保留用户修改 %d",
@@ -582,7 +593,7 @@ class PromptManager:
 
         return node_id
 
-    def _should_update_node(self, conn, node_id: str, new_data: Dict, now: str) -> bool:
+    def _should_update_node(self, db, node_id: str, new_data: Dict, now: str) -> bool:
         """检查节点是否需要更新，并执行更新。
 
         策略：
@@ -592,17 +603,18 @@ class PromptManager:
         from infrastructure.ai.prompt_seed.normalize import normalize_prompt_record
 
         # 获取当前激活版本 + 节点 variables（扩展字段如 _directives 存于此）
-        row = conn.execute("""
+        row = db.fetch_one("""
             SELECT v.id, v.version_number, v.system_prompt, v.user_template, v.created_by,
                    n.variables AS node_variables_json
             FROM prompt_versions v
             INNER JOIN prompt_nodes n ON n.active_version_id = v.id
             WHERE n.id = ?
-        """, (node_id,)).fetchone()
+        """, (node_id,))
 
         if not row:
             # 没有激活版本，直接插入新版本
-            return self._update_system_version(conn, node_id, new_data, 1, now)
+            with db.transaction() as conn:
+                return self._update_system_version(conn, node_id, new_data, 1, now)
 
         created_by = row["created_by"]
 
@@ -641,7 +653,8 @@ class PromptManager:
             return False
         else:
             # 系统版本：直接覆盖
-            return self._overwrite_system_version(conn, node_id, row["id"], new_norm, now)
+            with db.transaction() as conn:
+                return self._overwrite_system_version(conn, node_id, row["id"], new_norm, now)
 
     def _update_system_version(self, conn, node_id: str, new_data: Dict, next_ver: int, now: str) -> bool:
         """创建新的系统版本。"""
@@ -740,15 +753,14 @@ class PromptManager:
         """创建自定义模板包。"""
         db = self._get_db()
         tid = _uid()
-        now = datetime.now().isoformat()
-        conn = db.get_connection()
-        conn.execute("""
+        now = utcnow_iso()
+        db.execute("""
             INSERT INTO prompt_templates
             (id, name, description, category, version, author, icon, color,
              is_builtin, metadata, created_at, updated_at)
             VALUES (?, ?, ?, ?, '1.0.0', '', '📦', '#6b7280', 0, '{}', ?, ?)
         """, (tid, name, description, category, now, now))
-        conn.commit()
+        db.commit()
         return TemplateInfo({"id": tid, "name": name, "description": description,
                              "category": category, "node_count": 0})
 
@@ -847,7 +859,7 @@ class PromptManager:
         db = self._get_db()
         node_id = _uid()
         ver_id = _uid()
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
 
         tags_s = json.dumps(kwargs.get("tags", []), ensure_ascii=False)
         vars_s = json.dumps(kwargs.get("variables", []), ensure_ascii=False)
@@ -856,35 +868,39 @@ class PromptManager:
         cm = kwargs.get("contract_module")
         cmodel = kwargs.get("contract_model")
 
-        db.execute("""
-            INSERT INTO prompt_nodes
-            (id, template_id, node_key, name, description, category,
-             source, output_format, contract_module, contract_model, tags, variables,
-             is_builtin, sort_order, active_version_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
-        """, (
-            node_id, template_id, node_key, name,
-            kwargs.get("description", ""), kwargs.get("category", "generation"),
-            src, out_fmt, cm, cmodel, tags_s, vars_s,
-            ver_id, now, now,
-        ))
+        with db.transaction() as conn:
+            conn.execute("""
+                INSERT INTO prompt_nodes
+                (id, template_id, node_key, name, description, category,
+                 source, output_format, contract_module, contract_model, tags, variables,
+                 is_builtin, sort_order, active_version_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+            """, (
+                node_id, template_id, node_key, name,
+                kwargs.get("description", ""), kwargs.get("category", "generation"),
+                src, out_fmt, cm, cmodel, tags_s, vars_s,
+                ver_id, now, now,
+            ))
 
-        db.execute("""
-            INSERT INTO prompt_versions
-            (id, node_id, version_number, system_prompt, user_template,
-             change_summary, created_by, created_at)
-            VALUES (?, ?, 1, ?, ?, '初始版本', 'user', ?)
-        """, (ver_id, node_id, system_prompt, user_template, now))
+            conn.execute("""
+                INSERT INTO prompt_versions
+                (id, node_id, version_number, system_prompt, user_template,
+                 change_summary, created_by, created_at)
+                VALUES (?, ?, 1, ?, ?, '初始版本', 'user', ?)
+            """, (ver_id, node_id, system_prompt, user_template, now))
 
-        db.commit()
         return self.get_node(node_id, by_key=False)
 
     def delete_node(self, node_id: str) -> bool:
         """删除节点及其所有版本。"""
         db = self._get_db()
-        cursor = db.execute("DELETE FROM prompt_nodes WHERE id = ?", (node_id,))
-        db.commit()
-        return cursor.rowcount > 0
+        existed = db.fetch_one(
+            "SELECT 1 FROM prompt_nodes WHERE id = ?", (node_id,)
+        ) is not None
+        if existed:
+            db.execute("DELETE FROM prompt_nodes WHERE id = ?", (node_id,))
+            db.commit()
+        return existed
 
     # ------------------------------------------------------------------
     # 版本管理（核心！）
@@ -931,7 +947,7 @@ class PromptManager:
         ).fetchone()
         next_ver = (row["max_ver"] if row else 0) + 1
         new_ver_id = _uid()
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
 
         # 获取当前版本作为基础
         current = self._get_current_version(db, node_id)
@@ -941,15 +957,6 @@ class PromptManager:
         new_user = user_template if user_template is not None else (
             current.user_template if current else ""
         )
-
-        # 创建新版本
-        db.execute("""
-            INSERT INTO prompt_versions
-            (id, node_id, version_number, system_prompt, user_template,
-             change_summary, created_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'user', ?)
-        """, (new_ver_id, node_id, next_ver, new_system, new_user,
-              change_summary or f"v{next_ver} 编辑", now))
 
         # 更新节点的 active_version_id 和元字段
         set_clauses = ["active_version_id = ?", "updated_at = ?"]
@@ -985,8 +992,16 @@ class PromptManager:
 
         params.append(node_id)
         sql = f"UPDATE prompt_nodes SET {', '.join(set_clauses)} WHERE id = ?"
-        db.execute(sql, params)
-        db.commit()
+        with db.transaction() as conn:
+            # 创建新版本
+            conn.execute("""
+                INSERT INTO prompt_versions
+                (id, node_id, version_number, system_prompt, user_template,
+                 change_summary, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'user', ?)
+            """, (new_ver_id, node_id, next_ver, new_system, new_user,
+                  change_summary or f"v{next_ver} 编辑", now))
+            conn.execute(sql, params)
 
         return self.get_node(node_id, by_key=False)
 
@@ -1013,26 +1028,25 @@ class PromptManager:
         ).fetchone()
         next_ver = (row["max_ver"] if row else 0) + 1
         new_ver_id = _uid()
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
 
         # 以目标版本的内容创建新版本（标记为回滚）
-        db.execute("""
-            INSERT INTO prompt_versions
-            (id, node_id, version_number, system_prompt, user_template,
-             change_summary, created_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'user', ?)
-        """, (
-            new_ver_id, node_id, next_ver,
-            target.system_prompt, target.user_template,
-            f"回滚到 v{target.version_number}",
-            now,
-        ))
-
-        db.execute(
-            "UPDATE prompt_nodes SET active_version_id=?, updated_at=? WHERE id=?",
-            (new_ver_id, now, node_id),
-        )
-        db.commit()
+        with db.transaction() as conn:
+            conn.execute("""
+                INSERT INTO prompt_versions
+                (id, node_id, version_number, system_prompt, user_template,
+                 change_summary, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'user', ?)
+            """, (
+                new_ver_id, node_id, next_ver,
+                target.system_prompt, target.user_template,
+                f"回滚到 v{target.version_number}",
+                now,
+            ))
+            conn.execute(
+                "UPDATE prompt_nodes SET active_version_id=?, updated_at=? WHERE id=?",
+                (new_ver_id, now, node_id),
+            )
 
         return self.get_node(node_id, by_key=False)
 

@@ -115,10 +115,10 @@ class SqliteUnifiedCharacterRepository(CharacterRepository):
                 character.created_at, now,
             ),
         )
-        self._db.get_connection().commit()
+        self._db.commit()
 
     def delete(self, character_id: CharacterId) -> None:
         self._db.execute(
             "DELETE FROM unified_characters WHERE id = ?", (character_id.value,)
         )
-        self._db.get_connection().commit()
+        self._db.commit()

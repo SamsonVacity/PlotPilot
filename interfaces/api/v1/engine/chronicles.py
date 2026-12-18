@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
+from domain.shared.time_utils import to_utc_iso
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/novels", tags=["chronicles"])
@@ -122,7 +124,7 @@ def _build_chronicles_rows(
             "kind": snap.get("trigger_type") or snap.get("kind", "AUTO"),
             "name": snap.get("name", ""),
             "branch_name": snap.get("branch_name", "main"),
-            "created_at": snap.get("created_at"),
+            "created_at": to_utc_iso(snap.get("created_at")),
             "description": (snap.get("description") or "").strip() or None,
             "anchor_chapter": anchor,
         })
@@ -203,7 +205,7 @@ async def get_chronicles(novel_id: str) -> ChroniclesResponse:
                         kind=s.get("kind", "AUTO"),
                         name=s.get("name", ""),
                         branch_name=s.get("branch_name", "main"),
-                        created_at=s.get("created_at"),
+                        created_at=to_utc_iso(s.get("created_at")),
                         description=s.get("description"),
                         anchor_chapter=s.get("anchor_chapter"),
                     )

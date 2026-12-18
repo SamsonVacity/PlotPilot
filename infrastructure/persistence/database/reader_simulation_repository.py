@@ -1,5 +1,6 @@
 """读者模拟结果的 SQLite 仓储实现。"""
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import json
 import logging
@@ -45,12 +46,18 @@ class ReaderSimulationRepository:
             return
 
         try:
+            from infrastructure.persistence.database.write_dispatch import (
+                sqlite_writes_bypass_queue,
+            )
+
             sql = migration_path.read_text(encoding="utf-8")
             db = self._get_db()
-            # DatabaseConnection 没有 executescript；需要底层 sqlite3 连接
-            raw_conn = db.get_connection()
-            raw_conn.executescript(sql)
-            raw_conn.commit()
+            # DatabaseConnection 没有 executescript；需要底层 sqlite3 连接。
+            # DDL 兜底建表必须同步生效，故走 bypass 直连 writer 之外的路径。
+            with sqlite_writes_bypass_queue():
+                raw_conn = db.get_connection()
+                raw_conn.executescript(sql)
+                raw_conn.commit()
             logger.debug("reader_simulations 表初始化完成")
         except Exception as e:
             # SQL 里使用了 CREATE TABLE IF NOT EXISTS，
@@ -90,7 +97,7 @@ class ReaderSimulationRepository:
                 avg_scores.get("churn_risk", 30.0),
                 avg_scores.get("emotional_resonance", 50.0),
                 feedbacks_json,
-                datetime.utcnow().isoformat(),
+                utcnow_iso(),
             ),
         )
         db.commit()

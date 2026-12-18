@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from application.snapshot.services.snapshot_service import SnapshotService
+from domain.shared.time_utils import to_utc_iso
 from interfaces.api.dependencies import get_novel_service, get_snapshot_service
 
 logger = logging.getLogger(__name__)
@@ -105,7 +106,7 @@ async def list_snapshots(
                 active_foreshadows=snap.get("active_foreshadows", []),
                 outline=snap.get("outline", ""),
                 recent_chapters_summary=snap.get("recent_chapters_summary", ""),
-                created_at=snap.get("created_at", ""),
+                created_at=to_utc_iso(snap.get("created_at", "")),
                 bible_state=snap.get("bible_state", {}),
                 foreshadow_state=snap.get("foreshadow_state", {}),
             ))
@@ -148,7 +149,7 @@ async def get_snapshot(
         active_foreshadows=snapshot.get("active_foreshadows", []),
         outline=snapshot.get("outline", ""),
         recent_chapters_summary=snapshot.get("recent_chapters_summary", ""),
-        created_at=snapshot.get("created_at", ""),
+        created_at=to_utc_iso(snapshot.get("created_at", "")),
         bible_state=snapshot.get("bible_state", {}),
         foreshadow_state=snapshot.get("foreshadow_state", {}),
     )

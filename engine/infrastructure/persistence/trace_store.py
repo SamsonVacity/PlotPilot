@@ -47,7 +47,27 @@ class SqliteTraceStore(TracePort):
         self._db_pool = db_pool
         self._ensure_tables()
 
+    def _execute_write(self, sql: str, params: tuple = ()) -> None:
+        """写走 DatabaseConnection.execute（非 writer 线程入队）；兼容裸连接池/测试桩。"""
+        if hasattr(self._db_pool, "execute") and hasattr(self._db_pool, "commit"):
+            self._db_pool.execute(sql, params)
+            self._db_pool.commit()
+            return
+        with self._db_pool.get_connection() as conn:
+            conn.execute(sql, params)
+            conn.commit()
+
     def _ensure_tables(self) -> None:
+        from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
+
+        try:
+            # DDL 兜底建表需同步生效，走 bypass 直连
+            with sqlite_writes_bypass_queue():
+                self._ensure_tables_ddl()
+        except Exception as exc:
+            logger.error("Trace 表创建失败: %s", exc)
+
+    def _ensure_tables_ddl(self) -> None:
         try:
             with self._db_pool.get_connection() as conn:
                 conn.execute("""
@@ -139,8 +159,8 @@ class SqliteTraceStore(TracePort):
                 """)
                 self._ensure_ai_trace_span_columns(conn)
                 conn.commit()
-        except Exception as exc:
-            logger.error("Trace 表创建失败: %s", exc)
+        except Exception:
+            raise
 
     @staticmethod
     def _ensure_ai_trace_span_columns(conn) -> None:
@@ -162,27 +182,25 @@ class SqliteTraceStore(TracePort):
 
     async def record(self, trace: TraceRecord) -> None:
         try:
-            with self._db_pool.get_connection() as conn:
-                conn.execute(
-                    """INSERT INTO engine_traces
-                       (trace_id, novel_id, node_type, operation,
-                        input_summary, output_summary, score, violations,
-                        duration_ms, timestamp)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        trace.trace_id or str(uuid.uuid4()),
-                        getattr(trace, "novel_id", ""),
-                        trace.node_type,
-                        trace.operation,
-                        trace.input_summary[:200] if trace.input_summary else "",
-                        trace.output_summary[:200] if trace.output_summary else "",
-                        trace.score,
-                        json.dumps(trace.violations, ensure_ascii=False),
-                        trace.duration_ms,
-                        trace.timestamp or _utc_now(),
-                    ),
-                )
-                conn.commit()
+            self._execute_write(
+                """INSERT INTO engine_traces
+                   (trace_id, novel_id, node_type, operation,
+                    input_summary, output_summary, score, violations,
+                    duration_ms, timestamp)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    trace.trace_id or str(uuid.uuid4()),
+                    getattr(trace, "novel_id", ""),
+                    trace.node_type,
+                    trace.operation,
+                    trace.input_summary[:200] if trace.input_summary else "",
+                    trace.output_summary[:200] if trace.output_summary else "",
+                    trace.score,
+                    json.dumps(trace.violations, ensure_ascii=False),
+                    trace.duration_ms,
+                    trace.timestamp or _utc_now(),
+                ),
+            )
         except Exception as exc:
             logger.error("Trace 记录失败: %s", exc)
 
@@ -241,80 +259,76 @@ class SqliteTraceStore(TracePort):
     def record_ai_span(self, span: Mapping[str, Any]) -> None:
         """写入 AI Trace span。调用方传 dict，避免跨层类型耦合。"""
         try:
-            with self._db_pool.get_connection() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO ai_trace_spans (
-                        trace_id, span_id, parent_span_id, novel_id, operation, phase,
-                        stage, stage_label, node_id, node_type, contract_key, contract_version, source,
-                        model, generation_profile, variables_hash, variables_preview,
-                        variables_full, variable_sources, prompt_hash, prompt_preview,
-                        prompt_full, response_hash, response_preview, response_full,
-                        token_input, token_output, latency_ms, error, metadata, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        span.get("trace_id") or str(uuid.uuid4()),
-                        span.get("span_id") or str(uuid.uuid4()),
-                        span.get("parent_span_id"),
-                        span.get("novel_id") or "",
-                        span.get("operation") or "ai_call",
-                        span.get("phase") or "event",
-                        span.get("stage") or "",
-                        span.get("stage_label") or "",
-                        span.get("node_id"),
-                        span.get("node_type"),
-                        span.get("contract_key"),
-                        span.get("contract_version"),
-                        span.get("source"),
-                        span.get("model"),
-                        span.get("generation_profile"),
-                        span.get("variables_hash"),
-                        _json_dump(span.get("variables_preview"), None),
-                        _json_dump(span.get("variables_full"), None),
-                        _json_dump(span.get("variable_sources"), None),
-                        span.get("prompt_hash"),
-                        _json_dump(span.get("prompt_preview"), None),
-                        _json_dump(span.get("prompt_full"), None),
-                        span.get("response_hash"),
-                        _json_dump(span.get("response_preview"), None),
-                        _json_dump(span.get("response_full"), None),
-                        span.get("token_input"),
-                        span.get("token_output"),
-                        span.get("latency_ms"),
-                        span.get("error"),
-                        _json_dump(span.get("metadata"), {}),
-                        span.get("created_at") or _utc_now(),
-                    ),
-                )
-                conn.commit()
+            self._execute_write(
+                """
+                INSERT INTO ai_trace_spans (
+                    trace_id, span_id, parent_span_id, novel_id, operation, phase,
+                    stage, stage_label, node_id, node_type, contract_key, contract_version, source,
+                    model, generation_profile, variables_hash, variables_preview,
+                    variables_full, variable_sources, prompt_hash, prompt_preview,
+                    prompt_full, response_hash, response_preview, response_full,
+                    token_input, token_output, latency_ms, error, metadata, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    span.get("trace_id") or str(uuid.uuid4()),
+                    span.get("span_id") or str(uuid.uuid4()),
+                    span.get("parent_span_id"),
+                    span.get("novel_id") or "",
+                    span.get("operation") or "ai_call",
+                    span.get("phase") or "event",
+                    span.get("stage") or "",
+                    span.get("stage_label") or "",
+                    span.get("node_id"),
+                    span.get("node_type"),
+                    span.get("contract_key"),
+                    span.get("contract_version"),
+                    span.get("source"),
+                    span.get("model"),
+                    span.get("generation_profile"),
+                    span.get("variables_hash"),
+                    _json_dump(span.get("variables_preview"), None),
+                    _json_dump(span.get("variables_full"), None),
+                    _json_dump(span.get("variable_sources"), None),
+                    span.get("prompt_hash"),
+                    _json_dump(span.get("prompt_preview"), None),
+                    _json_dump(span.get("prompt_full"), None),
+                    span.get("response_hash"),
+                    _json_dump(span.get("response_preview"), None),
+                    _json_dump(span.get("response_full"), None),
+                    span.get("token_input"),
+                    span.get("token_output"),
+                    span.get("latency_ms"),
+                    span.get("error"),
+                    _json_dump(span.get("metadata"), {}),
+                    span.get("created_at") or _utc_now(),
+                ),
+            )
         except Exception as exc:
             logger.debug("AI Trace span 写入失败: %s", exc)
 
     def record_ai_artifact(self, artifact: Mapping[str, Any]) -> None:
         try:
-            with self._db_pool.get_connection() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO ai_trace_artifacts (
-                        artifact_id, trace_id, span_id, novel_id, kind, content_hash,
-                        content_preview, content_text, metadata, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        artifact.get("artifact_id") or str(uuid.uuid4()),
-                        artifact.get("trace_id") or "",
-                        artifact.get("span_id") or "",
-                        artifact.get("novel_id") or "",
-                        artifact.get("kind") or "text",
-                        artifact.get("content_hash") or "",
-                        artifact.get("content_preview"),
-                        artifact.get("content_text"),
-                        _json_dump(artifact.get("metadata"), {}),
-                        artifact.get("created_at") or _utc_now(),
-                    ),
-                )
-                conn.commit()
+            self._execute_write(
+                """
+                INSERT INTO ai_trace_artifacts (
+                    artifact_id, trace_id, span_id, novel_id, kind, content_hash,
+                    content_preview, content_text, metadata, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    artifact.get("artifact_id") or str(uuid.uuid4()),
+                    artifact.get("trace_id") or "",
+                    artifact.get("span_id") or "",
+                    artifact.get("novel_id") or "",
+                    artifact.get("kind") or "text",
+                    artifact.get("content_hash") or "",
+                    artifact.get("content_preview"),
+                    artifact.get("content_text"),
+                    _json_dump(artifact.get("metadata"), {}),
+                    artifact.get("created_at") or _utc_now(),
+                ),
+            )
         except Exception as exc:
             logger.debug("AI Trace artifact 写入失败: %s", exc)
 

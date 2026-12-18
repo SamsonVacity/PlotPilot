@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
+from domain.shared.time_utils import to_utc_iso
 
 logger = logging.getLogger(__name__)
 
@@ -314,7 +315,7 @@ async def list_checkpoints(novel_id: str, limit: int = 50):
             trigger_reason=cp.trigger_reason or "",
             parent_id=str(cp.parent_id) if cp.parent_id else None,
             chapter_number=cp.story_state.get("chapter_number") if isinstance(cp.story_state, dict) else None,
-            created_at=cp.created_at.isoformat() if hasattr(cp, 'created_at') and cp.created_at else "",
+            created_at=to_utc_iso(cp.created_at) if hasattr(cp, 'created_at') and cp.created_at else "",
             is_head=(cp_id_str == str(head_id)) if head_id else False,
         ))
 

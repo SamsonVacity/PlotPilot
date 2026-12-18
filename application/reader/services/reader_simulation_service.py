@@ -12,6 +12,7 @@
 - 挑刺党 (nitpicker): 关注文笔/表达、指出陈词滥调、对重复描写敏感
 """
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_naive
 
 import logging
 from datetime import datetime
@@ -341,7 +342,7 @@ class ReaderSimulationService:
             overall_readability=payload.overall_readability,
             chapter_hook_strength=payload.chapter_hook_strength,
             pacing_verdict=payload.pacing_verdict,
-            analyzed_at=datetime.utcnow(),
+            analyzed_at=utcnow_naive(),
         )
 
     @staticmethod
@@ -369,7 +370,7 @@ class ReaderSimulationService:
             chapter_number=chapter_number,
             feedbacks=feedbacks,
             pacing_verdict=reason,
-            analyzed_at=datetime.utcnow(),
+            analyzed_at=utcnow_naive(),
             is_error_placeholder=True,
             error_message=reason,
         )

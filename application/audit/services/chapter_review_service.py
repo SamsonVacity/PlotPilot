@@ -8,6 +8,7 @@
 - 伏笔使用检查
 - 改进建议生成
 """
+from domain.shared.time_utils import to_utc_iso, utcnow
 
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 from datetime import datetime
@@ -100,7 +101,7 @@ class ChapterReviewResult:
             "issues": [issue.to_dict() for issue in self.issues],
             "overall_score": self.overall_score,
             "improvement_suggestions": self.improvement_suggestions,
-            "reviewed_at": self.reviewed_at.isoformat()
+            "reviewed_at": to_utc_iso(self.reviewed_at)
         }
 
 
@@ -177,7 +178,7 @@ class ChapterReviewService:
             issues=issues,
             overall_score=overall_score,
             improvement_suggestions=improvement_suggestions,
-            reviewed_at=datetime.now()
+            reviewed_at=utcnow()
         )
 
     async def _check_character_consistency(

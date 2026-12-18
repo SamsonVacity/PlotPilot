@@ -6,12 +6,8 @@ import axios from 'axios'
  */
 export function isRequestCanceled(err: unknown): boolean {
   if (axios.isCancel(err)) return true
-  if (!(err instanceof Error)) {
-    const code = (err as { code?: string })?.code
-    return code === 'ERR_CANCELED'
-  }
-  const name = err.name
+  const name = (err as { name?: string })?.name
   if (name === 'AbortError' || name === 'CanceledError') return true
-  const code = (err as { code?: string }).code
+  const code = (err as { code?: string })?.code
   return code === 'ERR_CANCELED' || code === 'ECONNABORTED'
 }

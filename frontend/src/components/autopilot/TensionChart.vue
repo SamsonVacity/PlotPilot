@@ -280,7 +280,7 @@ async function loadTensionData() {
   try {
     const data = await monitorApi.getTensionCurve(props.novelId, {
       signal: ac.signal,
-      timeout: fetchTimeoutMs,
+      timeoutMs: fetchTimeoutMs,
     })
     if (ac.signal.aborted) {
       return

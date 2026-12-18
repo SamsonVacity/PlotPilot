@@ -152,6 +152,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { foreshadowApi } from '../../api/foreshadow'
 import { isRequestCanceled } from '../../utils/requestCancel'
@@ -206,7 +207,7 @@ const avgInterval = computed(() => {
 // 最近伏笔（按创建时间倒序）
 const recentForeshadows = computed(() => {
   const sorted = [...foreshadows.value].sort((a, b) => {
-    return new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    return parseServerDate(b.created_at).getTime() - parseServerDate(a.created_at).getTime()
   })
   return sorted.slice(0, props.maxRecent ?? 5)
 })

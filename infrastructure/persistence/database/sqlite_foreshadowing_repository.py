@@ -4,6 +4,7 @@
 替代文件系统 foreshadowings/{novel_id}.json。
 """
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import json
 import logging
@@ -69,7 +70,7 @@ class SqliteForeshadowingRepository(ForeshadowingRepository):
             ForeshadowingMapper.to_dict(registry),
             ensure_ascii=False,
         )
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         sql = """
             INSERT INTO novel_foreshadow_registry (novel_id, payload, updated_at)
             VALUES (?, ?, ?)
@@ -79,7 +80,7 @@ class SqliteForeshadowingRepository(ForeshadowingRepository):
         """
         self._db.execute(sql, (registry.novel_id.value, payload, now))
         self._sync_to_foreshadows_table(registry, now)
-        self._db.get_connection().commit()
+        self._db.commit()
 
     def _sync_to_foreshadows_table(self, registry: ForeshadowingRegistry, now: str) -> None:
         """将 registry 中的伏笔镜像写入 foreshadows 关系表（INSERT OR REPLACE）。"""
@@ -159,4 +160,4 @@ class SqliteForeshadowingRepository(ForeshadowingRepository):
             "DELETE FROM foreshadows WHERE novel_id = ?",
             (novel_id.value,),
         )
-        self._db.get_connection().commit()
+        self._db.commit()

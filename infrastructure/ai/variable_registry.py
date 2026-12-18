@@ -16,6 +16,7 @@ Architecture:
     └─ suggest_variables() — 为广场 UI 提供可用变量列表
 """
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import json
 import logging
@@ -62,12 +63,12 @@ class VariableRegistry:
             return
 
         db = self._get_db()
-        conn = db.get_connection()
 
         try:
-            rows = conn.execute(
+            # 用 DatabaseConnection.fetch_all 返回 dict（sqlite3.Row 无 .get）
+            rows = db.fetch_all(
                 "SELECT * FROM variable_registry ORDER BY scope, name"
-            ).fetchall()
+            )
 
             for row in rows:
                 try:
@@ -154,9 +155,8 @@ class VariableRegistry:
 
         del self._schemas[name]
         db = self._get_db()
-        conn = db.get_connection()
-        conn.execute("DELETE FROM variable_registry WHERE name = ?", (name,))
-        conn.commit()
+        db.execute("DELETE FROM variable_registry WHERE name = ?", (name,))
+        db.commit()
         return True
 
     # ─── 查询 ───
@@ -306,14 +306,13 @@ class VariableRegistry:
     def _persist_schema(self, schema: VariableSchema) -> None:
         """持久化变量 Schema 到 DB。"""
         db = self._get_db()
-        conn = db.get_connection()
 
         default_json = json.dumps(schema.default, ensure_ascii=False) if schema.default is not None else None
         enum_json = json.dumps(schema.enum_values, ensure_ascii=False) if schema.enum_values else "[]"
         examples_json = json.dumps(schema.examples[:5], ensure_ascii=False) if schema.examples else "[]"
-        now = datetime.now().isoformat()
+        now = utcnow_iso()
 
-        conn.execute("""
+        db.execute("""
             INSERT OR REPLACE INTO variable_registry
             (name, display_name, type, scope, is_required, default_value,
              description, source, enum_values, examples, updated_at)
@@ -331,7 +330,7 @@ class VariableRegistry:
             examples_json,
             now,
         ))
-        conn.commit()
+        db.commit()
 
     @staticmethod
     def _schema_changed(old: VariableSchema, new: VariableSchema) -> bool:

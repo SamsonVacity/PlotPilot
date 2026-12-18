@@ -1,4 +1,5 @@
 """Chapter 应用服务"""
+from domain.shared.time_utils import utcnow_naive
 from typing import List, Optional, Any
 from datetime import datetime
 import re
@@ -199,7 +200,7 @@ class ChapterService:
                 return review
 
         # 返回默认审阅
-        now = datetime.utcnow()
+        now = utcnow_naive()
         return ChapterReviewDTO(
             status="draft",
             memo="",
@@ -251,7 +252,7 @@ class ChapterService:
             )
 
         # 降级：返回临时对象（不应该到达这里）
-        now = datetime.utcnow()
+        now = utcnow_naive()
         return ChapterReviewDTO(
             status=status,
             memo=memo,

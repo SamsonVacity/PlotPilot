@@ -1,6 +1,7 @@
 """
 章节元素管理 API 路由
 """
+from domain.shared.time_utils import utcnow_naive
 
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
@@ -77,7 +78,7 @@ async def add_chapter_element(
             importance=Importance(request.importance),
             appearance_order=request.appearance_order,
             notes=request.notes,
-            created_at=datetime.now()
+            created_at=utcnow_naive()
         )
 
         await repo.save(element)
@@ -98,6 +99,8 @@ async def add_chapter_element(
             "success": True,
             "data": element.to_dict()
         }
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -162,7 +165,7 @@ async def batch_update_chapter_elements(
                 importance=Importance(elem_data.importance),
                 appearance_order=elem_data.appearance_order,
                 notes=elem_data.notes,
-                created_at=datetime.now()
+                created_at=utcnow_naive()
             )
             elements.append(element)
 

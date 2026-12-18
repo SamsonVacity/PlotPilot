@@ -1,4 +1,5 @@
 """自动 Bible 生成器 - 从小说标题生成完整的人物、地点、风格设定和世界观"""
+from domain.shared.time_utils import utcnow_naive
 import logging
 import json
 import uuid
@@ -1472,8 +1473,8 @@ class AutoBibleGenerator:
                             "subject_importance": subj_imp,
                             "object_importance": obj_imp,
                         },
-                        created_at=datetime.now(),
-                        updated_at=datetime.now()
+                        created_at=utcnow_naive(),
+                        updated_at=utcnow_naive()
                     )
                     try:
                         await self.triple_repository.save(triple)
@@ -1556,8 +1557,8 @@ class AutoBibleGenerator:
                             "object_importance": obj_imp,
                             "object_location_type": obj_lt,
                         },
-                        created_at=datetime.now(),
-                        updated_at=datetime.now()
+                        created_at=utcnow_naive(),
+                        updated_at=utcnow_naive()
                     )
                     try:
                         await self.triple_repository.save(triple)

@@ -38,7 +38,7 @@
 
         <n-button size="small" quaternary @click="goCastGraph">关系图</n-button>
 
-        <n-button type="primary" size="small" round :loading="saving" @click="saveContent" :disabled="!contentDirty">
+        <n-button type="primary" size="small" round :loading="saving" @click="saveContent()" :disabled="!contentDirty">
           保存
         </n-button>
       </n-space>
@@ -214,8 +214,9 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { useMessage, useDialog } from 'naive-ui'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
@@ -288,6 +289,10 @@ const content = ref('')
 const saving = ref(false)
 const saveStatus = ref<'unsaved' | 'saving' | 'saved'>('saved')
 const lastSaveTime = ref('')
+/** 当前已加载到编辑器的章节号（切章时路由参数会先变，保存必须针对旧章节） */
+const loadedChapterId = ref<number | null>(null)
+/** 最近一次成功落盘的内容快照：用于判断"真的还有未保存内容" */
+const lastSavedContent = ref<string | null>(null)
 
 const reviewStatus = ref('pending')
 const reviewMemo = ref('')
@@ -358,6 +363,12 @@ const canNext = computed(() => {
 const createTime = ref('—')
 const updateTime = ref('—')
 
+const formatDateTime = (raw?: string | null): string => {
+  if (!raw) return '—'
+  const d = parseServerDate(raw)
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString('zh-CN', { hour12: false })
+}
+
 const toolOptions = [
   { label: '复制全文', key: 'copy' },
   { label: '清空正文', key: 'clear' },
@@ -377,34 +388,97 @@ const handleToolSelect = (key: string) => {
   }
 }
 
-const saveContent = async (fromAutosave = false) => {
-  const cid = chapterId.value
-  if (cid == null || saving.value) return
-  if (fromAutosave && saveStatus.value === 'saved') return
-  saving.value = true
-  saveStatus.value = 'saving'
+// 保存状态机：
+// - 同一时刻只允许一个保存请求在飞（inFlightSave），期间的再次保存请求记为 pendingSave，
+//   当前请求结束后自动续存最新内容（不再像旧版那样直接 return 丢保存）；
+// - 只有请求返回时 content 仍等于发出的快照，才把状态置为 saved —— 避免保存期间的新输入被误标已保存；
+// - 切章 / 离开路由前调用 flushPendingSave 把未保存内容落盘。
+let inFlightSave: Promise<boolean> | null = null
+let pendingSave = false
 
+const saveContent = async (_fromAutosave = false): Promise<boolean> => {
+  const cid = loadedChapterId.value
+  if (cid == null) return false
+  if (inFlightSave) {
+    pendingSave = true
+    return inFlightSave
+  }
+
+  const run = (async () => {
+    let ok = true
+    for (;;) {
+      pendingSave = false
+      // 已经是最新内容，无需再发请求
+      if (saveStatus.value === 'saved' && content.value === lastSavedContent.value) break
+
+      const snapshot = content.value
+      saveStatus.value = 'saving'
+      try {
+        await chapterApi.updateChapter(slug, cid, {
+          content: snapshot
+        })
+        lastSavedContent.value = snapshot
+        lastSaveTime.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+        updateTime.value = new Date().toLocaleString('zh-CN', { hour12: false })
+        if (content.value === snapshot) {
+          saveStatus.value = 'saved'
+          message.success('已保存')
+        } else {
+          // 保存期间用户又改了内容：保持"未保存"，循环继续落盘最新内容
+          saveStatus.value = 'unsaved'
+          pendingSave = true
+        }
+        // Refresh book stats after successful save
+        statsStore.onChapterSaved(slug, cid)
+      } catch (error) {
+        console.error('Failed to save content:', error)
+        saveStatus.value = 'unsaved'
+        message.error('保存失败，请稍后重试')
+        ok = false
+        pendingSave = false
+        break
+      }
+      if (!pendingSave) break
+    }
+    return ok
+  })()
+
+  inFlightSave = run
+  saving.value = true
   try {
-    await chapterApi.updateChapter(slug, cid, {
-      content: content.value
-    })
-    saveStatus.value = 'saved'
-    lastSaveTime.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-    updateTime.value = new Date().toLocaleString('zh-CN', { hour12: false })
-    message.success('已保存')
-    // Refresh book stats after successful save
-    statsStore.onChapterSaved(slug, cid)
-  } catch (error) {
-    console.error('Failed to save content:', error)
-    saveStatus.value = 'unsaved'
-    message.error('保存失败，请稍后重试')
+    return await run
   } finally {
+    if (inFlightSave === run) inFlightSave = null
     saving.value = false
   }
 }
 
+/** 把尚未落盘的内容保存掉（切章 / 离开路由 / 卸载前调用）。 */
+const flushPendingSave = async (): Promise<void> => {
+  autosaveTask.cancel()
+  if (inFlightSave) {
+    try {
+      await inFlightSave
+    } catch {
+      /* 错误已在 saveContent 内提示 */
+    }
+  }
+  if (
+    loadedChapterId.value != null &&
+    (saveStatus.value === 'unsaved' || content.value !== lastSavedContent.value)
+  ) {
+    try {
+      await saveContent(true)
+    } catch {
+      /* 错误已在 saveContent 内提示 */
+    }
+  }
+}
+
 const autosaveTask = useDebouncedTask(
-  () => saveContent(true),
+  async () => {
+    await saveContent(true)
+  },
   runtimePerformance.editor.chapterAutosaveMs,
   {
     onError: error => {
@@ -491,6 +565,7 @@ const loadChapter = async () => {
   if (cid === null) {
     return
   }
+  loadedChapterId.value = cid
 
   // 章节列表用 v1 chapters；旧 /api/book/.../desk 在后端不存在
   const [chaptersList, chapterData, rev, structureResult] = await Promise.allSettled([
@@ -509,13 +584,16 @@ const loadChapter = async () => {
   // Handle chapter data API result
   if (chapterData.status === 'fulfilled') {
     content.value = chapterData.value.content || ''
-    if (content.value) {
-      createTime.value = new Date(chapterData.value.created_at).toLocaleString('zh-CN', { hour12: false })
-      updateTime.value = new Date(chapterData.value.updated_at).toLocaleString('zh-CN', { hour12: false })
-    }
+    lastSavedContent.value = content.value
+    createTime.value = formatDateTime(chapterData.value.created_at)
+    updateTime.value = formatDateTime(chapterData.value.updated_at)
     updatePreview(false)
   } else {
     console.error('Failed to load chapter:', chapterData.reason)
+    // 加载失败时清空编辑区，避免把上一章的正文误存进新章节
+    content.value = ''
+    lastSavedContent.value = ''
+    updatePreview(false)
   }
 
   // Handle review API result
@@ -539,6 +617,7 @@ const loadChapter = async () => {
   }
 
   saveStatus.value = 'saved'
+  pendingSave = false
   await loadInferenceEvidence()
 }
 
@@ -616,6 +695,8 @@ watch(
   () => route.params.id,
   async () => {
     if (route.name !== 'Chapter') return
+    // 切章前先把上一章未保存内容落盘（防抖窗口内的输入不能丢）
+    await flushPendingSave()
     autosaveTask.cancel()
     previewTask.cancel()
     pageLoading.value = true
@@ -629,6 +710,12 @@ watch(
     }
   }
 )
+
+// 离开当前路由（返回工作台 / 侧栏跳转 / 浏览器后退）前落盘未保存内容
+onBeforeRouteLeave(async () => {
+  await flushPendingSave()
+  return true
+})
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeySave)
@@ -644,6 +731,15 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeySave)
+  autosaveTask.cancel()
+  previewTask.cancel()
+  // 非路由跳转导致的卸载也尽量把未保存内容落盘
+  if (
+    loadedChapterId.value != null &&
+    (saveStatus.value === 'unsaved' || content.value !== lastSavedContent.value)
+  ) {
+    void flushPendingSave()
+  }
 })
 </script>
 

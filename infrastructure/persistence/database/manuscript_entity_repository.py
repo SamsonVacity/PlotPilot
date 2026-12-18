@@ -1,5 +1,6 @@
 """手稿实体：道具 CRUD + 章节提及索引。"""
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import json
 import logging
@@ -17,7 +18,7 @@ class ManuscriptEntityRepository:
         self.db = db
 
     def _now(self) -> str:
-        return datetime.utcnow().isoformat()
+        return utcnow_iso()
 
     def list_props(self, novel_id: str) -> List[Dict[str, Any]]:
         rows = self.db.fetch_all(
@@ -63,7 +64,7 @@ class ManuscriptEntityRepository:
                 now,
             ),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
         return self.get_prop(novel_id, pid) or {}
 
     def get_prop(self, novel_id: str, prop_id: str) -> Optional[Dict[str, Any]]:
@@ -106,11 +107,11 @@ class ManuscriptEntityRepository:
             """,
             (nm, desc, aj, hc, fc, ik, now, novel_id, prop_id),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def delete_prop(self, novel_id: str, prop_id: str) -> None:
         self.db.execute("DELETE FROM bible_props WHERE novel_id = ? AND id = ?", (novel_id, prop_id))
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def replace_chapter_mentions(
         self,
@@ -119,22 +120,21 @@ class ManuscriptEntityRepository:
         rows: Sequence[Tuple[str, str, str, int]],
     ) -> None:
         """rows: (kind, entity_id, display_label, count)"""
-        conn = self.db.get_connection()
-        conn.execute(
-            "DELETE FROM chapter_entity_mentions WHERE novel_id = ? AND chapter_number = ?",
-            (novel_id, chapter_number),
-        )
         now = self._now()
-        for kind, eid, label, cnt in rows:
+        with self.db.transaction() as conn:
             conn.execute(
-                """
-                INSERT INTO chapter_entity_mentions (
-                    novel_id, chapter_number, entity_kind, entity_id, display_label, mention_count, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (novel_id, chapter_number, kind, eid, label or eid, max(1, int(cnt)), now),
+                "DELETE FROM chapter_entity_mentions WHERE novel_id = ? AND chapter_number = ?",
+                (novel_id, chapter_number),
             )
-        conn.commit()
+            for kind, eid, label, cnt in rows:
+                conn.execute(
+                    """
+                    INSERT INTO chapter_entity_mentions (
+                        novel_id, chapter_number, entity_kind, entity_id, display_label, mention_count, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (novel_id, chapter_number, kind, eid, label or eid, max(1, int(cnt)), now),
+                )
 
     def list_chapter_mentions(self, novel_id: str, chapter_number: int) -> List[Dict[str, Any]]:
         rows = self.db.fetch_all(

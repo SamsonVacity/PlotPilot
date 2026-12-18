@@ -782,6 +782,8 @@ async def create_next_act(
             current_act_id=act_id
         )
         return result
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -821,6 +823,8 @@ async def get_act_detail(
             "success": True,
             "data": act.to_dict()
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取幕详情失败: {str(e)}")
 

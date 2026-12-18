@@ -152,6 +152,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { ref, watch, computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import {
@@ -212,7 +213,7 @@ const scoreColor = getScoreColor
 function formatTime(ts: string): string {
   if (!ts) return ''
   try {
-    const d = new Date(ts)
+    const d = parseServerDate(ts)
     return `${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`
   } catch {
     return ts

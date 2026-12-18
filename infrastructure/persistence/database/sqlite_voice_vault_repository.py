@@ -1,4 +1,5 @@
 """SQLite Voice Vault Repository Implementation"""
+from domain.shared.time_utils import utcnow_iso
 import logging
 from typing import List, Optional
 from uuid import uuid4
@@ -33,7 +34,7 @@ class SqliteVoiceVaultRepository(VoiceVaultRepository):
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         self.db.execute(sql, (
             sample_id,
             novel_id,
@@ -44,7 +45,7 @@ class SqliteVoiceVaultRepository(VoiceVaultRepository):
             diff_analysis,
             now
         ))
-        self.db.get_connection().commit()
+        self.db.commit()
         logger.info(f"Added voice sample: {sample_id} for novel {novel_id}")
         return sample_id
 

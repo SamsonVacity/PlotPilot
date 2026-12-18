@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, RedirectResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.requests import Request
 import threading
 import signal
@@ -74,6 +74,7 @@ log_startup_banner(
     fields={
         "Release": APP_RELEASE_VERSION,
         "Build": BACKEND_BUILD_ID,
+        # 仅用于启动日志展示，保留本地时间可读性（不写入存储 / 不进入 API）
         "Time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "Log level": logging.getLevelName(log_level),
         "Log file": log_file,
@@ -151,24 +152,73 @@ def _sync_daemon_compat_state() -> None:
     _daemon_stop_event = manager.stop_event
 
 
+# 后端 API / 静态资源保留前缀：不参与 SPA 兜底，未命中直接 404 JSON
+_SPA_RESERVED_PREFIXES = ("api", "stats", "assets", "_", "favicon")
+
+
+def _is_reserved_spa_path(full_path: str) -> bool:
+    for prefix in _SPA_RESERVED_PREFIXES:
+        if prefix in ("_", "favicon"):
+            if full_path.startswith(prefix):
+                return True
+        elif full_path == prefix or full_path.startswith(prefix + "/"):
+            return True
+    return False
+
+
 def _register_spa_fallback(created: FastAPI) -> None:
+    from starlette.routing import Match
+
+    # 快照：只包含兜底路由之前注册的真实路由，用于判断「路径存在但方法不对」→ 405
+    existing_routes = list(created.router.routes)
+
+    def _known_path_methods(path: str) -> set[str]:
+        allowed: set[str] = set()
+        probe = {"type": "http", "path": path, "root_path": "", "method": "__probe__"}
+        for route in existing_routes:
+            methods = getattr(route, "methods", None)
+            if not methods:
+                continue
+            try:
+                match, _ = route.matches(probe)
+            except Exception:
+                continue
+            if match is not Match.NONE:
+                allowed.update(methods)
+        return allowed
+
+    def _method_not_allowed(allowed: set[str]) -> JSONResponse:
+        allow_header = ", ".join(sorted(allowed)) if allowed else "GET, HEAD"
+        return JSONResponse(
+            {"error": "Method Not Allowed"},
+            status_code=405,
+            headers={"Allow": allow_header},
+        )
+
     @created.get("/{full_path:path}", include_in_schema=False)
-    @created.post("/{full_path:path}", include_in_schema=False)
-    @created.put("/{full_path:path}", include_in_schema=False)
-    @created.patch("/{full_path:path}", include_in_schema=False)
-    @created.delete("/{full_path:path}", include_in_schema=False)
-    async def spa_fallback(full_path: str, req: Request):
-        """SPA fallback — 所有未匹配的路径返回 index.html"""
-        if (full_path.startswith("api/") or full_path.startswith("stats/")
-                or full_path.startswith("assets/") or full_path.startswith("_")):
-            if not full_path.endswith('/'):
-                redirect_url = req.url.path + '/'
-                if req.url.query:
-                    redirect_url += '?' + req.url.query
-                return RedirectResponse(url=redirect_url, status_code=307)
+    async def spa_fallback(full_path: str):
+        """SPA fallback — 仅 GET 未匹配路径返回 index.html；保留前缀 404 JSON；已有路径错方法 405。"""
+        allowed = _known_path_methods("/" + full_path)
+        if allowed:
+            return _method_not_allowed(allowed)
+        if _is_reserved_spa_path(full_path):
             return JSONResponse({"error": "Not Found"}, status_code=404)
         index_html = globals().get("_INDEX_HTML", _FRONTEND_DIR / "index.html")
         return FileResponse(str(index_html), media_type="text/html")
+
+    @created.api_route(
+        "/{full_path:path}",
+        methods=["POST", "PUT", "PATCH", "DELETE"],
+        include_in_schema=False,
+    )
+    async def non_get_fallback(full_path: str):
+        """非 GET 未匹配请求：已有路径错方法 405；保留前缀返回 404 JSON；其余 405（不再落到 index.html）。"""
+        allowed = _known_path_methods("/" + full_path)
+        if allowed:
+            return _method_not_allowed(allowed)
+        if _is_reserved_spa_path(full_path):
+            return JSONResponse({"error": "Not Found"}, status_code=404)
+        return _method_not_allowed(allowed)
 
 
 def create_app(app_settings: BackendSettings | None = None) -> FastAPI:
@@ -291,12 +341,45 @@ def create_app(app_settings: BackendSettings | None = None) -> FastAPI:
 
 app = create_app(settings)
 
-def _assert_internal_shutdown_localhost(request: Request) -> None:
+_LOOPBACK_HOSTS = ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost")
+
+
+def _is_loopback(host: str) -> bool:
+    return (host or "").strip().lower() in _LOOPBACK_HOSTS
+
+
+def _assert_local_request(request: Request) -> None:
+    """仅允许本机直连请求。
+
+    只查 request.client.host 不够：同机反向代理（nginx/caddy 等）转发进来的
+    外网请求，client.host 同样是 127.0.0.1。代理若带了 X-Forwarded-For /
+    X-Real-IP / Forwarded，则按代理给出的真实客户端地址再校验一次，
+    只要不是回环地址就拒绝。
+    """
     if not request.client:
         raise HTTPException(status_code=403, detail="forbidden")
-    host = request.client.host or ""
-    if host not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+    if not _is_loopback(request.client.host or ""):
         raise HTTPException(status_code=403, detail="forbidden")
+
+    forwarded = ""
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        forwarded = xff.split(",")[0].strip()
+    if not forwarded:
+        forwarded = (request.headers.get("x-real-ip") or "").strip()
+    if not forwarded:
+        # RFC 7239 Forwarded: for=1.2.3.4;proto=https
+        fwd = request.headers.get("forwarded", "")
+        for part in fwd.split(";"):
+            if part.strip().lower().startswith("for="):
+                forwarded = part.split("=", 1)[1].strip().strip('"')
+                break
+    if forwarded and not _is_loopback(forwarded):
+        raise HTTPException(status_code=403, detail="forbidden")
+
+
+def _assert_internal_shutdown_localhost(request: Request) -> None:
+    _assert_local_request(request)
 
 
 def _internal_shutdown_after_response() -> None:
@@ -407,4 +490,5 @@ if os.name == "nt":
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # 与 cli.py / CLAUDE.md 保持一致：默认只监听回环，避免把无鉴权 API 暴露到局域网
+    uvicorn.run(app, host="127.0.0.1", port=8005)

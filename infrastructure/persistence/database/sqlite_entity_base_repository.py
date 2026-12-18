@@ -61,7 +61,7 @@ class SqliteEntityBaseRepository(EntityBaseRepository):
             VALUES (?, ?, ?, ?, ?)
         """
         self.db.execute(sql, (entity_id, novel_id, entity_type, name, core_attributes_json))
-        self.db.get_connection().commit()
+        self.db.commit()
 
         logger.info(f"Created entity {entity_id} ({entity_type}: {name}) for novel {novel_id}")
         return entity_id

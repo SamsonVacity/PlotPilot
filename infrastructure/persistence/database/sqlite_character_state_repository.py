@@ -32,7 +32,7 @@ class SqliteCharacterStateRepository(CharacterStateRepository):
             state.current_state_summary,
             state.last_updated_chapter,
         ))
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def get(self, character_id: str, novel_id: str) -> Optional[CharacterState]:
         """获取指定角色在指定小说中的状态"""
@@ -58,12 +58,17 @@ class SqliteCharacterStateRepository(CharacterStateRepository):
         return [s for s in all_states if s.get_active_scars()]
 
     def delete(self, character_id: str, novel_id: str) -> bool:
-        cur = self.db.execute(
-            "DELETE FROM character_states WHERE character_id = ? AND novel_id = ?",
+        existed = self.db.fetch_one(
+            "SELECT 1 FROM character_states WHERE character_id = ? AND novel_id = ?",
             (character_id, novel_id),
-        )
-        self.db.get_connection().commit()
-        return cur.rowcount > 0
+        ) is not None
+        if existed:
+            self.db.execute(
+                "DELETE FROM character_states WHERE character_id = ? AND novel_id = ?",
+                (character_id, novel_id),
+            )
+            self.db.commit()
+        return existed
 
     def _row_to_state(self, row) -> CharacterState:
         """将数据库行转换为 CharacterState 对象"""

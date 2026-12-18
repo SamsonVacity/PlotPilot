@@ -9,6 +9,12 @@ def _make_repo():
 
     class _DB:
         def get_connection(self): return conn
+        def execute(self, sql, params=()):
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur
+        def commit(self):
+            conn.commit()
         def fetch_one(self, sql, params=()):
             cur = conn.execute(sql, params)
             row = cur.fetchone()

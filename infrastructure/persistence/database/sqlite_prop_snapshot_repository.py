@@ -35,7 +35,7 @@ class SqlitePropSnapshotRepository(PropSnapshotRepository):
                 json.dumps(attributes_snapshot, ensure_ascii=False), now,
             ),
         )
-        self._db.get_connection().commit()
+        self._db.commit()
 
     def get_snapshot(self, prop_id: str, chapter_number: int) -> Optional[Dict[str, Any]]:
         row = self._db.fetch_one(

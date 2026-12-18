@@ -18,7 +18,13 @@ logger = logging.getLogger(__name__)
 _sqlite_writer_thread_ident: Optional[int] = None
 
 # interfaces.main startup：在持久化消费者线程就绪之前允许直连 SQLite（见 startup_sqlite_writes_bypass_queue）
-_startup_sqlite_bootstrap_depth = 0
+# 必须是线程本地计数：旧实现用模块级全局计数，A 线程进入 bypass 期间所有线程
+# 都会被判定为「允许直连」，单写者约束在窗口期内对全进程失效。
+_bypass_state = threading.local()
+
+
+def _bypass_depth() -> int:
+    return int(getattr(_bypass_state, "depth", 0))
 
 
 def register_sqlite_writer_thread() -> None:
@@ -43,14 +49,13 @@ def sqlite_writes_bypass_queue():
     """临时允许调用方线程直连 SQLite。
 
     仅用于启动早期迁移、测试初始化，或必须写后立刻读的轻量交互态。
-    注意：上下文内不要使用 ``await``。
+    注意：上下文内不要使用 ``await``（仅对当前线程生效）。
     """
-    global _startup_sqlite_bootstrap_depth
-    _startup_sqlite_bootstrap_depth += 1
+    _bypass_state.depth = _bypass_depth() + 1
     try:
         yield
     finally:
-        _startup_sqlite_bootstrap_depth -= 1
+        _bypass_state.depth = _bypass_depth() - 1
 
 
 @contextlib.contextmanager
@@ -62,7 +67,7 @@ def startup_sqlite_writes_bypass_queue():
 
 def allow_direct_sqlite_writes() -> bool:
     """脚本 / 迁移 / 启动早期 bypass / 个别单测可走直连写库；正式运行时默认走队列。"""
-    if _startup_sqlite_bootstrap_depth > 0:
+    if _bypass_depth() > 0:
         return True
     return SQLiteWriteEnvironmentSettings.from_env().direct_writes
 

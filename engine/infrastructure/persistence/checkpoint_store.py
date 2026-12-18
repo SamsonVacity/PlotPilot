@@ -38,8 +38,27 @@ class CheckpointStore:
         self._db_pool = db_pool
         self._ensure_tables()
 
+    def _execute_write(self, sql: str, params: tuple = ()) -> None:
+        """写走 DatabaseConnection.execute（非 writer 线程入队）；兼容裸连接池/测试桩。"""
+        if hasattr(self._db_pool, "execute") and hasattr(self._db_pool, "commit"):
+            self._db_pool.execute(sql, params)
+            self._db_pool.commit()
+            return
+        with self._db_pool.get_connection() as conn:
+            conn.execute(sql, params)
+            conn.commit()
+
     def _ensure_tables(self):
-        """确保表存在"""
+        """确保表存在（DDL 兜底建表需同步生效，走 bypass 直连）"""
+        from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
+
+        try:
+            with sqlite_writes_bypass_queue():
+                self._ensure_tables_ddl()
+        except Exception as e:
+            logger.error(f"Checkpoint表创建失败: {e}")
+
+    def _ensure_tables_ddl(self):
         try:
             with self._db_pool.get_connection() as conn:
                 conn.execute("""
@@ -75,8 +94,8 @@ class CheckpointStore:
                     )
                 """)
                 conn.commit()
-        except Exception as e:
-            logger.error(f"Checkpoint表创建失败: {e}")
+        except Exception:
+            raise
 
     async def save(self, checkpoint: Checkpoint) -> CheckpointId:
         """保存Checkpoint
@@ -88,30 +107,28 @@ class CheckpointStore:
             Checkpoint ID
         """
         try:
-            with self._db_pool.get_connection() as conn:
-                conn.execute(
-                    """INSERT OR REPLACE INTO checkpoints
-                       (id, story_id, parent_id, trigger_type, trigger_reason,
-                        story_state, character_masks, emotion_ledger,
-                        active_foreshadows, outline, recent_chapters_summary, is_active)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
-                    (
-                        checkpoint.checkpoint_id.value,
-                        checkpoint.story_id,
-                        checkpoint.parent_id.value if checkpoint.parent_id else None,
-                        checkpoint.trigger_type.value,
-                        checkpoint.trigger_reason,
-                        json.dumps(checkpoint.story_state, ensure_ascii=False),
-                        json.dumps(checkpoint.character_masks, ensure_ascii=False),
-                        json.dumps(checkpoint.emotion_ledger, ensure_ascii=False),
-                        json.dumps(checkpoint.active_foreshadows, ensure_ascii=False),
-                        checkpoint.outline,
-                        checkpoint.recent_chapters_summary,
-                    )
-                )
-                conn.commit()
-                logger.info(f"Checkpoint已保存: {checkpoint.checkpoint_id.value}")
-                return checkpoint.checkpoint_id
+            self._execute_write(
+                """INSERT OR REPLACE INTO checkpoints
+                   (id, story_id, parent_id, trigger_type, trigger_reason,
+                    story_state, character_masks, emotion_ledger,
+                    active_foreshadows, outline, recent_chapters_summary, is_active)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                (
+                    checkpoint.checkpoint_id.value,
+                    checkpoint.story_id,
+                    checkpoint.parent_id.value if checkpoint.parent_id else None,
+                    checkpoint.trigger_type.value,
+                    checkpoint.trigger_reason,
+                    json.dumps(checkpoint.story_state, ensure_ascii=False),
+                    json.dumps(checkpoint.character_masks, ensure_ascii=False),
+                    json.dumps(checkpoint.emotion_ledger, ensure_ascii=False),
+                    json.dumps(checkpoint.active_foreshadows, ensure_ascii=False),
+                    checkpoint.outline,
+                    checkpoint.recent_chapters_summary,
+                ),
+            )
+            logger.info(f"Checkpoint已保存: {checkpoint.checkpoint_id.value}")
+            return checkpoint.checkpoint_id
 
         except Exception as e:
             logger.error(f"保存Checkpoint失败: {e}")
@@ -186,14 +203,12 @@ class CheckpointStore:
     async def set_head(self, story_id: str, checkpoint_id: CheckpointId) -> None:
         """设置HEAD指针"""
         try:
-            with self._db_pool.get_connection() as conn:
-                conn.execute(
-                    """INSERT OR REPLACE INTO checkpoint_heads
-                       (story_id, checkpoint_id, updated_at)
-                       VALUES (?, ?, CURRENT_TIMESTAMP)""",
-                    (story_id, checkpoint_id.value)
-                )
-                conn.commit()
+            self._execute_write(
+                """INSERT OR REPLACE INTO checkpoint_heads
+                   (story_id, checkpoint_id, updated_at)
+                   VALUES (?, ?, CURRENT_TIMESTAMP)""",
+                (story_id, checkpoint_id.value),
+            )
 
         except Exception as e:
             logger.error(f"设置HEAD指针失败: {e}")
@@ -229,12 +244,10 @@ class CheckpointStore:
     async def soft_delete(self, checkpoint_id: CheckpointId) -> None:
         """软删除Checkpoint（保留策略执行）"""
         try:
-            with self._db_pool.get_connection() as conn:
-                conn.execute(
-                    "UPDATE checkpoints SET is_active = 0 WHERE id = ?",
-                    (checkpoint_id.value,)
-                )
-                conn.commit()
+            self._execute_write(
+                "UPDATE checkpoints SET is_active = 0 WHERE id = ?",
+                (checkpoint_id.value,),
+            )
 
         except Exception as e:
             logger.error(f"软删除Checkpoint失败: {e}")

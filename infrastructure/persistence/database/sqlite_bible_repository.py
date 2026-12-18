@@ -4,6 +4,7 @@ Bible-owned world/location/style/timeline data stays in Bible tables; characters
 are read and written through unified_characters, the canonical character store.
 """
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import json
 import logging
@@ -31,7 +32,7 @@ class SqliteBibleRepository(BibleRepository):
 
     @staticmethod
     def _now() -> str:
-        return datetime.utcnow().isoformat()
+        return utcnow_iso()
 
     def _clear_children(self, conn, novel_id: str) -> None:
         conn.execute("DELETE FROM bible_style_notes WHERE novel_id = ?", (novel_id,))
@@ -43,8 +44,7 @@ class SqliteBibleRepository(BibleRepository):
     def save(self, bible: Bible) -> None:
         novel_id = bible.novel_id.value
         now = self._now()
-        conn = self._conn()
-        try:
+        with self.db.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO bibles (id, novel_id, schema_version, extensions, created_at, updated_at)
@@ -117,11 +117,6 @@ class SqliteBibleRepository(BibleRepository):
                     """,
                     (sn.id, novel_id, sn.category, sn.content or "", now, now),
                 )
-
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
 
     def _save_unified_character(self, conn, novel_id: str, char: Any, now: str) -> None:
         cid = char.character_id.value
@@ -379,14 +374,9 @@ class SqliteBibleRepository(BibleRepository):
         row = self.db.fetch_one("SELECT novel_id FROM bibles WHERE id = ?", (bible_id,))
         if not row:
             return
-        conn = self._conn()
-        try:
-            self._clear_children(conn, row["novel_id"])
-            conn.execute("DELETE FROM bibles WHERE id = ?", (bible_id,))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self.db.transaction() as tx:
+            self._clear_children(tx, row["novel_id"])
+            tx.execute("DELETE FROM bibles WHERE id = ?", (bible_id,))
 
     def exists(self, bible_id: str) -> bool:
         return self.db.fetch_one("SELECT 1 AS o FROM bibles WHERE id = ?", (bible_id,)) is not None
@@ -416,4 +406,4 @@ class SqliteBibleRepository(BibleRepository):
             """,
             (mental_state, verbal_tic, idle_behavior, self._now(), novel_id, character_id),
         )
-        self.db.get_connection().commit()
+        self.db.commit()

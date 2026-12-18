@@ -1103,12 +1103,15 @@ async def resume_invocation(session_id: str, request: ResumeInvocationRequest) -
         repos["attempt"].save(attempt)
         repos["session"].save(session)
     _publish_autopilot_session_state(session)
-    asyncio.create_task(
+    from application.core.background_tasks import spawn
+
+    spawn(
         _run_streaming_invocation_attempt(
             session_id=session.id,
             attempt_id=attempt.id,
             config=_config_from_dict({**request.config, "operation": session.operation}),
-        )
+        ),
+        name=f"invocation-attempt:{attempt.id}",
     )
     return {
         "session": _session_payload(repos, session),
@@ -1154,12 +1157,15 @@ async def retry_invocation(session_id: str, request: ResumeInvocationRequest) ->
         repos["attempt"].save(attempt)
         repos["session"].save(session)
     _publish_autopilot_session_state(session)
-    asyncio.create_task(
+    from application.core.background_tasks import spawn
+
+    spawn(
         _run_streaming_invocation_attempt(
             session_id=session.id,
             attempt_id=attempt.id,
             config=_config_from_dict({**request.config, "operation": session.operation}),
-        )
+        ),
+        name=f"invocation-attempt:{attempt.id}",
     )
     return {
         "session": _session_payload(repos, session),

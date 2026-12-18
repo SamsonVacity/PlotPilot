@@ -41,7 +41,7 @@ class SqliteNarrativeMemoryRepository:
                 entity.lifecycle_status,
             ),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
         return entity
 
     def upsert_atom(self, atom: MemoryAtom) -> MemoryAtom:
@@ -93,7 +93,7 @@ class SqliteNarrativeMemoryRepository:
                 *dedupe_params,
             ),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
         existing = self.db.fetch_one(
             """
             SELECT id FROM memory_atoms
@@ -168,7 +168,7 @@ class SqliteNarrativeMemoryRepository:
                 """,
                 (act.id, act.novel_id, act.atom_id, act.action, act.note),
             )
-        self.db.get_connection().commit()
+        self.db.commit()
         return self.get_atom(novel_id, atom_id)
 
     def save_projection(self, projection: MemoryProjection) -> MemoryProjection:
@@ -187,7 +187,7 @@ class SqliteNarrativeMemoryRepository:
                 json.dumps(projection.data, ensure_ascii=False),
             ),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
         return projection
 
     def get_projection(

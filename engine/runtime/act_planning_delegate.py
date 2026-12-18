@@ -211,16 +211,24 @@ async def run_act_planning(host: Any, novel: Novel) -> None:
                 rec_chapters_per_act,
             )
             try:
+                created_act_id = None
                 last_act = act_nodes[-1] if act_nodes else None
                 if last_act:
                     # 关键：把 _find_parent_volume_for_new_act 算好的父卷真的用起来。
                     # 以前这个值只用于日志和首幕，第二幕起又继承上一幕的父卷，
                     # 结果整本书的幕全挂在第一卷。
-                    await host.planning_service.create_next_act_auto(
+                    create_result = await host.planning_service.create_next_act_auto(
                         novel_id=novel_id,
                         current_act_id=last_act.id,
                         parent_volume_id=parent_volume.id,
                     )
+                    created = (
+                        create_result.get("next_act")
+                        if isinstance(create_result, dict)
+                        else None
+                    )
+                    if isinstance(created, dict):
+                        created_act_id = created.get("id")
                 else:
                     logger.info("[%s] 创建首幕", novel.novel_id)
                     first_act = StoryNode(
@@ -237,13 +245,19 @@ async def run_act_planning(host: Any, novel: Novel) -> None:
                         suggested_chapter_count=rec_chapters_per_act,
                     )
                     await host.story_node_repo.save(first_act)
+                    created_act_id = first_act.id
 
                 all_nodes = await host.story_node_repo.get_by_novel(novel_id)
                 act_nodes = sorted(
                     [n for n in all_nodes if n.node_type.value == "act"],
                     key=lambda n: n.number,
                 )
-                target_act = next((n for n in act_nodes if n.number == target_act_number), None)
+                # 优先按刚创建出来的幕 id 定位（幕号有空洞时 number 可能对不上 target_act_number，
+                # 旧逻辑会落空并回退宏观规划，造成反复重规划）
+                if created_act_id:
+                    target_act = next((n for n in act_nodes if n.id == created_act_id), None)
+                if target_act is None:
+                    target_act = next((n for n in act_nodes if n.number == target_act_number), None)
             except Exception as e:
                 logger.warning("[%s] 动态幕生成失败: %s", novel.novel_id, e)
 
@@ -337,7 +351,8 @@ async def run_act_planning(host: Any, novel: Novel) -> None:
     act_children = host.story_node_repo.get_children_sync(target_act.id)
     confirmed_chapters = [n for n in act_children if n.node_type.value == "chapter"]
 
-    novel.current_act = target_act_number - 1
+    # 以实际落到的幕号为准（动态生成时幕号可能不等于 target_act_number）
+    novel.current_act = max(int(target_act.number) - 1, 0)
 
     if not confirmed_chapters:
         logger.error("[%s] 幕 %s 仍无章节节点，下轮继续幕级规划", novel.novel_id, target_act_number)

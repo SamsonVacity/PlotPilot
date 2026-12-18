@@ -295,6 +295,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { ref, computed, watch } from 'vue'
 import { useMessage, useDialog } from 'naive-ui'
 import { worldlineApi, type CheckpointNode, type WorldlineGraph, type BranchInfo } from '@/api/worldline'
@@ -588,7 +589,7 @@ watch(() => props.slug, () => {
 
 function formatTime(ts: string): string {
   if (!ts) return ''
-  const d = new Date(ts)
+  const d = parseServerDate(ts)
   const now = new Date()
   const diff = now.getTime() - d.getTime()
   if (diff < 0) return d.toLocaleString('zh-CN')

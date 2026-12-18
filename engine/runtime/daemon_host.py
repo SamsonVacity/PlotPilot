@@ -1670,8 +1670,11 @@ class DaemonHostMixin:
             total_words = self._sum_completed_chapter_words(novel.novel_id.value)
             logger.info(f"[{novel.novel_id}] 自动触发宏观诊断：{trigger_reason}")
 
-            asyncio.create_task(
-                self._run_macro_diagnosis_background(novel.novel_id.value, total_words, trigger_reason)
+            from application.core.background_tasks import spawn
+
+            spawn(
+                self._run_macro_diagnosis_background(novel.novel_id.value, total_words, trigger_reason),
+                name=f"macro-diagnosis:{novel.novel_id.value}",
             )
 
         except Exception as e:
@@ -2342,17 +2345,17 @@ class DaemonHostMixin:
             logger.warning(f"[{novel_id}] 无可用卷节点，无法确定父卷")
             return None
 
-        # 统计每个卷下的幕数量
-        volume_act_counts: Dict[int, int] = {}
+        # 统计每个卷下的幕数量（按卷 id 计数：卷号若按部重新计数，用 number 作 key 会串卷）
+        volume_act_counts: Dict[str, int] = {}
         for v in volume_nodes:
-            volume_act_counts[v.number] = sum(
+            volume_act_counts[v.id] = sum(
                 1 for a in act_nodes if a.parent_id == v.id
             )
 
         # 策略：从第一个卷开始找，返回第一个「幕数 < rec_acts_per_volume」的卷
         # 如果所有卷都满了，返回最后一个卷（允许超发）
         for v in volume_nodes:
-            current_count = volume_act_counts.get(v.number, 0)
+            current_count = volume_act_counts.get(v.id, 0)
             if current_count < rec_acts_per_volume:
                 logger.info(
                     f"[{novel_id}] 父卷选择：第{v}卷已有{current_count}幕"

@@ -43,6 +43,16 @@ def _configured_pool_size(default: int) -> int:
     return value if value > 0 else default
 
 
+class PoolExecuteResult:
+    """连接归还后仍可安全读取的执行结果（不持有游标/连接引用）。"""
+
+    __slots__ = ("rowcount", "lastrowid")
+
+    def __init__(self, rowcount: int, lastrowid: Optional[int]):
+        self.rowcount = rowcount
+        self.lastrowid = lastrowid
+
+
 class SQLiteConnectionPool:
     """SQLite 连接池（单进程多线程安全）
 
@@ -113,7 +123,11 @@ class SQLiteConnectionPool:
 
     @contextmanager
     def get_connection(self):
-        """获取连接（上下文管理器，自动归还）"""
+        """获取连接（上下文管理器，自动归还）
+
+        异常离开或连接上仍有未提交事务时，归还前强制 rollback ——
+        否则下一个借用者会继承半截事务（持锁 / 误提交他人写入）。
+        """
         if not self._initialized:
             self.initialize()
 
@@ -143,6 +157,16 @@ class SQLiteConnectionPool:
             # 归还连接
             if conn is not None:
                 try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+            if conn is not None:
+                try:
                     self._pool.put(conn, timeout=0.1)
                     self._stats["connections_returned"] += 1
                 except queue.Full:
@@ -153,17 +177,23 @@ class SQLiteConnectionPool:
                     except Exception:
                         pass
 
-    def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
-        """执行 SQL 语句（自动获取连接）"""
+    def execute(self, sql: str, params: tuple = ()) -> "PoolExecuteResult":
+        """执行 SQL 语句（自动获取连接）。
+
+        注意：连接在方法返回前已归还池中，因此不返回裸游标（游标绑定连接，
+        归还后可能被其它线程并发使用），只返回脱钩的 rowcount/lastrowid。
+        """
         with self.get_connection() as conn:
-            return conn.execute(sql, params)
+            cursor = conn.execute(sql, params)
+            conn.commit()
+            return PoolExecuteResult(cursor.rowcount, cursor.lastrowid)
 
     def execute_with_retry(
         self,
         sql: str,
         params: tuple = (),
         max_retries: int = None
-    ) -> sqlite3.Cursor:
+    ) -> "PoolExecuteResult":
         """执行 SQL 语句（带重试）"""
         last_error = None
         retry_settings = get_sqlite_retry_settings()
@@ -174,7 +204,7 @@ class SQLiteConnectionPool:
                 with self.get_connection() as conn:
                     cursor = conn.execute(sql, params)
                     conn.commit()
-                    return cursor
+                    return PoolExecuteResult(cursor.rowcount, cursor.lastrowid)
 
             except sqlite3.OperationalError as e:
                 last_error = e
@@ -232,6 +262,7 @@ class SQLiteConnectionPool:
                 logger.error(f"关闭连接失败: {e}")
 
         logger.info(f"已关闭 {closed} 个数据库连接")
+        self._initialized = False
 
     def get_stats(self) -> dict:
         """获取连接池统计信息"""

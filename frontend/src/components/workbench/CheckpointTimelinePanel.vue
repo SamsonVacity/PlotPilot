@@ -85,6 +85,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { ref, onMounted } from 'vue'
 import { useMessage } from 'naive-ui'
 import {
@@ -120,7 +121,7 @@ function triggerLabel(type: string): string {
 function formatTime(t: string): string {
   if (!t) return ''
   try {
-    return new Date(t).toLocaleString('zh-CN', {
+    return parseServerDate(t).toLocaleString('zh-CN', {
       month: 'numeric',
       day: 'numeric',
       hour: '2-digit',

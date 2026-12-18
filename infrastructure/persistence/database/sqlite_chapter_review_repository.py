@@ -1,5 +1,6 @@
 """SQLite Chapter Review Repository：章节审阅（审定）记录。"""
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso, utcnow_naive
 
 import logging
 from dataclasses import dataclass
@@ -29,9 +30,9 @@ class SqliteChapterReviewRepository:
         created_at = row.get("created_at")
         updated_at = row.get("updated_at")
         try:
-            ca = datetime.fromisoformat(created_at) if isinstance(created_at, str) else datetime.utcnow()
+            ca = datetime.fromisoformat(created_at) if isinstance(created_at, str) else utcnow_naive()
         except Exception:
-            ca = datetime.utcnow()
+            ca = utcnow_naive()
         try:
             ua = datetime.fromisoformat(updated_at) if isinstance(updated_at, str) else ca
         except Exception:
@@ -44,7 +45,7 @@ class SqliteChapterReviewRepository:
         )
 
     def upsert(self, novel_id: str, chapter_number: int, *, status: str, memo: str) -> ChapterReviewDTO:
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         self.db.execute(
             """
             INSERT INTO chapter_reviews (novel_id, chapter_number, status, memo, created_at, updated_at)
@@ -56,11 +57,11 @@ class SqliteChapterReviewRepository:
             """,
             (novel_id, int(chapter_number), status, memo or "", now, now),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
         return self.get(novel_id, chapter_number) or ChapterReviewDTO(
             status=status,
             memo=memo or "",
-            created_at=datetime.utcnow(),
-            updated_at=datetime.utcnow(),
+            created_at=utcnow_naive(),
+            updated_at=utcnow_naive(),
         )
 

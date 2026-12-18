@@ -3,6 +3,8 @@ from typing import Any, Optional, List, Dict
 from datetime import datetime, timedelta, time
 import logging
 
+from domain.shared.time_utils import utcnow, utcnow_naive
+
 from ..repositories.stats_repository import StatsRepository
 from ..models.stats_models import GlobalStats, BookStats, ChapterStats, WritingProgress
 
@@ -135,7 +137,7 @@ class StatsService:
             total_words=total_words,
             avg_chapter_words=avg_chapter_words,
             completion_rate=completion_rate,
-            last_updated=datetime.now()
+            last_updated=utcnow()
         )
 
         logger.info(f"Book stats for {slug}: {total_chapters} chapters, {completed_chapters} completed, {total_words} words")
@@ -225,7 +227,7 @@ class StatsService:
         if not records:
             return []
 
-        now = datetime.now()
+        now = utcnow_naive()
         start_day = (now - timedelta(days=safe_days - 1)).date()
         buckets: Dict[Any, Dict[str, int]] = {}
 

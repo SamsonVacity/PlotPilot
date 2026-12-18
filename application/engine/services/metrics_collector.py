@@ -8,6 +8,7 @@
 - 持久化队列深度
 - 守护进程轮询周期
 """
+from domain.shared.time_utils import utcnow
 import logging
 import threading
 import time
@@ -153,7 +154,7 @@ class MetricsCollector:
                 "message": message,
                 "severity": severity,
                 "tags": tags,
-                "timestamp": datetime.now().isoformat(),
+                "timestamp": utcnow().isoformat(),
             }
 
             # 记录日志

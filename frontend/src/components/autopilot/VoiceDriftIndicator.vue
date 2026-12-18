@@ -87,6 +87,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { ref, computed, watch, onMounted } from 'vue'
 import { monitorApi } from '@/api/monitor'
 import { usePolling } from '@/composables/usePolling'
@@ -225,7 +226,7 @@ function showDetail() {
 // 格式化时间
 function formatTime(timestamp: string): string {
   try {
-    const date = new Date(timestamp)
+    const date = parseServerDate(timestamp)
     return date.toLocaleString('zh-CN', {
       month: '2-digit',
       day: '2-digit',

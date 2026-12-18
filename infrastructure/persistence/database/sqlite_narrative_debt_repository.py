@@ -37,7 +37,7 @@ class SqliteNarrativeDebtRepository(NarrativeDebtRepository):
             debt.context,
             debt.id,
         ))
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def save_batch(self, debts: List[NarrativeDebt]) -> None:
         for debt in debts:
@@ -96,23 +96,34 @@ class SqliteNarrativeDebtRepository(NarrativeDebtRepository):
             "UPDATE narrative_debts SET resolved_chapter = ?, is_overdue = 0, updated_at = datetime('now') WHERE id = ?",
             (chapter, debt_id),
         )
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def mark_overdue_batch(self, novel_id: str, current_chapter: int) -> int:
         """批量标记逾期债务"""
-        cur = self.db.execute(
-            """UPDATE narrative_debts SET is_overdue = 1, updated_at = datetime('now')
-               WHERE novel_id = ? AND is_overdue = 0 AND resolved_chapter IS NULL
-               AND due_chapter IS NOT NULL AND due_chapter < ?""",
+        where = """novel_id = ? AND is_overdue = 0 AND resolved_chapter IS NULL
+               AND due_chapter IS NOT NULL AND due_chapter < ?"""
+        row = self.db.fetch_one(
+            f"SELECT COUNT(*) AS c FROM narrative_debts WHERE {where}",
             (novel_id, current_chapter),
         )
-        self.db.get_connection().commit()
-        return cur.rowcount
+        affected = int(row["c"]) if row and row.get("c") is not None else 0
+        if affected:
+            self.db.execute(
+                f"""UPDATE narrative_debts SET is_overdue = 1, updated_at = datetime('now')
+                   WHERE {where}""",
+                (novel_id, current_chapter),
+            )
+            self.db.commit()
+        return affected
 
     def delete(self, debt_id: str) -> bool:
-        cur = self.db.execute("DELETE FROM narrative_debts WHERE id = ?", (debt_id,))
-        self.db.get_connection().commit()
-        return cur.rowcount > 0
+        existed = self.db.fetch_one(
+            "SELECT 1 FROM narrative_debts WHERE id = ?", (debt_id,)
+        ) is not None
+        if existed:
+            self.db.execute("DELETE FROM narrative_debts WHERE id = ?", (debt_id,))
+            self.db.commit()
+        return existed
 
     def _row_to_debt(self, row) -> NarrativeDebt:
         d = dict(row)

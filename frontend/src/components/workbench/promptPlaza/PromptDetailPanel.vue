@@ -199,6 +199,7 @@
 </template>
 
 <script setup lang="ts">
+import { parseServerDate } from '@/utils/time'
 import { ref, computed, watch, onMounted } from 'vue'
 import {
   NTag, NTabs, NTabPane, NInput, NForm, NFormItem,
@@ -329,7 +330,7 @@ async function showVersionDetail(ver: PromptVersion) {
 function formatTime(timeStr: string): string {
   if (!timeStr) return ''
   try {
-    const d = new Date(timeStr)
+    const d = parseServerDate(timeStr)
     return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   } catch {
     return timeStr.slice(0, 16)

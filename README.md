@@ -255,8 +255,11 @@ cd frontend && npm install && npm run dev
 | `DISABLE_AUTO_DAEMON` | 设为 `1` 禁止启动时自动拉起守护进程 |
 | `LOG_LEVEL` / `LOG_FILE` | 日志级别与路径 |
 | `PLOTPILOT_CLOUD_BASE_URL` / `PLOTPILOT_CLOUD_CLIENT_NAME` / `PLOTPILOT_CLOUD_TIMEOUT` | 云广场连接器：端点（默认 `https://plotpilot.xyz`）、客户端标识（默认 `plotpilot-kernel`）、请求超时秒数 |
+| `PLOTPILOT_CDZL_BASE_URL` / `PLOTPILOT_CDZL_CONSOLE_URL` | 超导智联模型网关联动：网关 Base URL（默认 `http://127.0.0.1:18003/v1`）与「模型管理」控制台地址（默认 `https://cdzl.cloud/admin/models`）。AI 控制台预设「超导智联 · 模型网关」、模型元数据展示与「令牌管理 · 授权 PlotPilot」深链均使用这两个地址；当 `OPENAI_BASE_URL` 指向超导智联网关时会自动选中该预设 |
 
 完整说明见 [`.env.example`](.env.example)。
+
+> **超导智联模型网关联动**：在超导智联「模型管理 → 令牌管理」为 PlotPilot 创建令牌（或通过 cdzl-grant 的 `plotpilot` 授权写入 `OPENAI_API_KEY/OPENAI_BASE_URL/OPENAI_MODEL`），把网关地址与令牌填入 AI 控制台的「超导智联 · 模型网关」预设即可。网关 `/v1/models` 会附带模型管理里的类型、上下文长度、最大输出、流式支持、说明与计费信息，PlotPilot 会直接展示在模型选择下方，并提供跳转到「模型列表 / 令牌管理」的快捷入口。
 
 ---
 

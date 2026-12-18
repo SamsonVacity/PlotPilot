@@ -25,7 +25,7 @@ class SqlitePropEventRepository(PropEventRepository):
                 event.description, event.source.value, event.created_at,
             ),
         )
-        self._db.get_connection().commit()
+        self._db.commit()
 
     def list_for_prop(self, prop_id: str) -> List[PropEvent]:
         rows = self._db.fetch_all(

@@ -1,4 +1,5 @@
 """Novel 应用服务"""
+from domain.shared.time_utils import utcnow_naive
 import json
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
@@ -71,8 +72,8 @@ class NovelService:
             order_index=0,
             planning_status=PlanningStatus.CONFIRMED,
             planning_source=PlanningSource.AI_MACRO,
-            created_at=datetime.now(),
-            updated_at=datetime.now(),
+            created_at=utcnow_naive(),
+            updated_at=utcnow_naive(),
         )
         self.story_node_repository.save_sync(act_node)
 
@@ -355,8 +356,8 @@ class NovelService:
                         content=content,
                         word_count=len(content),
                         status="draft",
-                        created_at=datetime.now(),
-                        updated_at=datetime.now()
+                        created_at=utcnow_naive(),
+                        updated_at=utcnow_naive()
                     )
 
                     self.story_node_repository.save_sync(chapter_node)

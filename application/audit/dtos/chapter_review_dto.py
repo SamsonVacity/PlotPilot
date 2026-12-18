@@ -1,4 +1,5 @@
 """Chapter Review 数据传输对象"""
+from domain.shared.time_utils import to_utc_iso, utcnow_naive
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
@@ -17,8 +18,8 @@ class ChapterReviewDTO:
         return {
             "status": self.status,
             "memo": self.memo,
-            "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat()
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at)
         }
 
     @classmethod
@@ -27,6 +28,6 @@ class ChapterReviewDTO:
         return cls(
             status=data.get("status", "draft"),
             memo=data.get("memo", ""),
-            created_at=datetime.fromisoformat(data["created_at"]) if "created_at" in data else datetime.utcnow(),
-            updated_at=datetime.fromisoformat(data["updated_at"]) if "updated_at" in data else datetime.utcnow()
+            created_at=datetime.fromisoformat(data["created_at"]) if "created_at" in data else utcnow_naive(),
+            updated_at=datetime.fromisoformat(data["updated_at"]) if "updated_at" in data else utcnow_naive()
         )

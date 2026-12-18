@@ -1,6 +1,7 @@
 """
 章节元素关联领域模型
 """
+from domain.shared.time_utils import utcnow_naive
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -82,5 +83,5 @@ class ChapterElement:
             importance=Importance(data.get("importance", "normal")),
             appearance_order=data.get("appearance_order"),
             notes=data.get("notes"),
-            created_at=datetime.fromisoformat(data["created_at"]) if isinstance(data.get("created_at"), str) else data.get("created_at", datetime.now()),
+            created_at=datetime.fromisoformat(data["created_at"]) if isinstance(data.get("created_at"), str) else data.get("created_at", utcnow_naive()),
         )

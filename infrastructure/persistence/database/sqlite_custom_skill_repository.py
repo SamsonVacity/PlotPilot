@@ -4,6 +4,7 @@
 每个自定义技能归属于某个 novel，用户在前端填写提示词内容，
 运行时被包装为 ThemeSkill 实例注入管线。
 """
+from domain.shared.time_utils import utcnow_iso
 import json
 import logging
 from datetime import datetime
@@ -40,8 +41,14 @@ class SqliteCustomSkillRepository:
                 UNIQUE(novel_id, skill_key)
             )
         """
-        self.db.execute(sql)
-        self.db.get_connection().commit()
+        from infrastructure.persistence.database.write_dispatch import (
+            sqlite_writes_bypass_queue,
+        )
+
+        # DDL 兜底建表必须同步生效，故走 bypass 直连
+        with sqlite_writes_bypass_queue():
+            self.db.execute(sql)
+            self.db.commit()
 
     def save(self, skill_data: Dict[str, Any]) -> None:
         """保存自定义技能（UPSERT）
@@ -59,7 +66,7 @@ class SqliteCustomSkillRepository:
                 - beat_triggers: 触发关键词（逗号分隔）
                 - audit_checks: 审计检查项列表
         """
-        now = datetime.utcnow().isoformat()
+        now = utcnow_iso()
         sql = """
             INSERT INTO custom_theme_skills (
                 id, novel_id, skill_key, skill_name, skill_description,
@@ -95,7 +102,7 @@ class SqliteCustomSkillRepository:
             now,
             now,
         ))
-        self.db.get_connection().commit()
+        self.db.commit()
 
     def list_by_novel(self, novel_id: str) -> List[Dict[str, Any]]:
         """列出小说的所有自定义技能"""
@@ -113,7 +120,7 @@ class SqliteCustomSkillRepository:
         """删除技能"""
         sql = "DELETE FROM custom_theme_skills WHERE id = ?"
         self.db.execute(sql, (skill_id,))
-        self.db.get_connection().commit()
+        self.db.commit()
         return True
 
     def _row_to_dict(self, row: dict) -> Dict[str, Any]:

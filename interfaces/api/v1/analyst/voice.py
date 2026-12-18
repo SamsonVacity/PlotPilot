@@ -1,4 +1,5 @@
 """Voice API 路由"""
+from domain.shared.time_utils import utcnow
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, Field
@@ -110,7 +111,7 @@ def get_voice_fingerprint(
                 avg_sentence_length=0.0,
                 sentence_count=0,
                 sample_count=0,
-                last_updated=datetime.now().isoformat()
+                last_updated=utcnow().isoformat()
             )
 
         return VoiceFingerprintResponse(

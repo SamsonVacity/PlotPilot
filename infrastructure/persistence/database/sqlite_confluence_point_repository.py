@@ -1,4 +1,5 @@
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 import json
 import logging
@@ -8,6 +9,7 @@ from typing import List, Optional
 from domain.novel.entities.confluence_point import ConfluencePoint
 from domain.novel.repositories.confluence_point_repository import ConfluencePointRepository
 from infrastructure.persistence.database.connection import DatabaseConnection
+from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
 
 logger = logging.getLogger(__name__)
 
@@ -39,56 +41,52 @@ class SqliteConfluencePointRepository(ConfluencePointRepository):
         return self.db.get_connection()
 
     def _ensure_table(self):
-        conn = self._conn()
-        conn.execute(_CREATE_TABLE_SQL)
-        conn.commit()
+        # 建表 DDL 属于启动期一次性操作，需同步生效（读方可能立刻查表）
+        with sqlite_writes_bypass_queue():
+            conn = self._conn()
+            conn.execute(_CREATE_TABLE_SQL)
+            conn.commit()
 
     def _now(self) -> str:
-        return datetime.utcnow().isoformat()
+        return utcnow_iso()
 
     def save(self, cp: ConfluencePoint) -> None:
         now = self._now()
-        conn = self._conn()
-        try:
-            conn.execute(
-                """
-                INSERT INTO confluence_points (
-                    id, novel_id, source_storyline_id, target_storyline_id,
-                    target_chapter, merge_type, context_summary,
-                    pre_reveal_hint, behavior_guards, resolved,
-                    created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    source_storyline_id = excluded.source_storyline_id,
-                    target_storyline_id = excluded.target_storyline_id,
-                    target_chapter = excluded.target_chapter,
-                    merge_type = excluded.merge_type,
-                    context_summary = excluded.context_summary,
-                    pre_reveal_hint = excluded.pre_reveal_hint,
-                    behavior_guards = excluded.behavior_guards,
-                    resolved = excluded.resolved,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    cp.id,
-                    cp.novel_id,
-                    cp.source_storyline_id,
-                    cp.target_storyline_id,
-                    cp.target_chapter,
-                    cp.merge_type,
-                    cp.context_summary,
-                    cp.pre_reveal_hint,
-                    json.dumps(cp.behavior_guards, ensure_ascii=False),
-                    1 if cp.resolved else 0,
-                    now,
-                    now,
-                ),
+        self.db.execute(
+            """
+            INSERT INTO confluence_points (
+                id, novel_id, source_storyline_id, target_storyline_id,
+                target_chapter, merge_type, context_summary,
+                pre_reveal_hint, behavior_guards, resolved,
+                created_at, updated_at
             )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                source_storyline_id = excluded.source_storyline_id,
+                target_storyline_id = excluded.target_storyline_id,
+                target_chapter = excluded.target_chapter,
+                merge_type = excluded.merge_type,
+                context_summary = excluded.context_summary,
+                pre_reveal_hint = excluded.pre_reveal_hint,
+                behavior_guards = excluded.behavior_guards,
+                resolved = excluded.resolved,
+                updated_at = excluded.updated_at
+            """,
+            (
+                cp.id,
+                cp.novel_id,
+                cp.source_storyline_id,
+                cp.target_storyline_id,
+                cp.target_chapter,
+                cp.merge_type,
+                cp.context_summary,
+                cp.pre_reveal_hint,
+                json.dumps(cp.behavior_guards, ensure_ascii=False),
+                1 if cp.resolved else 0,
+                now,
+                now,
+            ),
+        )
 
     def get_by_id(self, cp_id: str) -> Optional[ConfluencePoint]:
         row = self.db.fetch_one(
@@ -111,13 +109,7 @@ class SqliteConfluencePointRepository(ConfluencePointRepository):
         return [self._row_to_entity(r) for r in rows]
 
     def delete(self, cp_id: str) -> None:
-        conn = self._conn()
-        try:
-            conn.execute("DELETE FROM confluence_points WHERE id = ?", (cp_id,))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        self.db.execute("DELETE FROM confluence_points WHERE id = ?", (cp_id,))
 
     def _row_to_entity(self, row: dict) -> ConfluencePoint:
         guards = []

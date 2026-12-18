@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from time import perf_counter
 from typing import Any, Callable, Dict, List, Literal, Optional
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
@@ -32,6 +34,39 @@ _ROLE_PROFILE_NAMES = {
     ROLE_KNOWLEDGE: '知识图谱模型',
 }
 
+# ── 超导智联（cdzl-models）模型网关联动 ──────────────────────────────
+# 网关地址与「模型管理」控制台地址可用环境变量覆盖（部署在别的机器/域名时）。
+CDZL_GATEWAY_PRESET_KEY = 'cdzl-gateway'
+CDZL_DEFAULT_BASE_URL = 'http://127.0.0.1:18003/v1'
+CDZL_DEFAULT_CONSOLE_URL = 'https://cdzl.cloud/admin/models'
+
+
+def cdzl_gateway_base_url() -> str:
+    return (os.getenv('PLOTPILOT_CDZL_BASE_URL') or '').strip() or CDZL_DEFAULT_BASE_URL
+
+
+def cdzl_console_url() -> str:
+    return (os.getenv('PLOTPILOT_CDZL_CONSOLE_URL') or '').strip() or CDZL_DEFAULT_CONSOLE_URL
+
+
+def is_cdzl_gateway_url(base_url: str) -> bool:
+    """判断 base_url 是否指向超导智联模型网关（本机 18003 或 cdzl.cloud 域名）。"""
+    raw = (base_url or '').strip().lower()
+    if not raw:
+        return False
+    if raw.rstrip('/') == cdzl_gateway_base_url().lower().rstrip('/'):
+        return True
+    if 'cdzl.cloud' in raw:
+        return True
+    candidate = raw if '://' in raw else f'http://{raw}'
+    try:
+        parsed = urlparse(candidate)
+        port = parsed.port
+    except ValueError:
+        return False
+    host = (parsed.hostname or '').lower()
+    return host in ('127.0.0.1', 'localhost', '::1') and port == 18003
+
 
 class LLMPreset(BaseModel):
     key: str
@@ -41,6 +76,8 @@ class LLMPreset(BaseModel):
     default_model: str = ''
     description: str = ''
     tags: List[str] = Field(default_factory=list)
+    #: 该预设对应的外部管理控制台地址（如超导智联「模型管理」），前端据此渲染入口
+    console_url: str = ''
 
 
 class LLMProfile(BaseModel):
@@ -129,6 +166,9 @@ class LLMControlPanelData(BaseModel):
     config: LLMControlConfig
     presets: List[LLMPreset]
     runtime: LLMRuntimeSummary
+    #: 超导智联模型网关联动信息（网关地址 + 模型管理控制台地址）
+    cdzl_gateway_url: str = ''
+    cdzl_console_url: str = ''
 
 
 class LLMTestResult(BaseModel):
@@ -210,6 +250,16 @@ class LLMControlService:
                 default_model='',
                 description='适用于所有 OpenAI-compatible 网关：OpenAI、DeepSeek、Qwen、GLM、豆包、SiliconFlow、OpenRouter 等。',
                 tags=['custom', 'openai-compatible', 'domestic'],
+            ),
+            LLMPreset(
+                key=CDZL_GATEWAY_PRESET_KEY,
+                label='超导智联 · 模型网关',
+                protocol='openai',
+                default_base_url=cdzl_gateway_base_url(),
+                default_model='',
+                description='超导智联统一模型网关（OpenAI 兼容）。到超导智联「模型管理 → 令牌管理」创建令牌并粘贴到 API Key；点「拉取模型」会从网关同步模型列表及其类型、上下文窗口、最大输出与计费信息。',
+                tags=['gateway', 'cdzl', 'preset'],
+                console_url=cdzl_console_url(),
             ),
             LLMPreset(
                 key='openai-official',
@@ -294,6 +344,8 @@ class LLMControlService:
             config=config,
             presets=self.get_presets(),
             runtime=self.get_runtime_summary(config),
+            cdzl_gateway_url=cdzl_gateway_base_url(),
+            cdzl_console_url=cdzl_console_url(),
         )
 
     def get_config(self) -> LLMControlConfig:
@@ -638,9 +690,12 @@ class LLMControlService:
             })
             active_profile_id = profiles[1].id
         elif openai_key and (env.provider == 'openai' or not env.provider):
+            # 环境变量由超导智联授权下发（cdzl-grant 写 OPENAI_*）时，
+            # 直接识别为「超导智联 · 模型网关」预设，AI 控制台自动显示管理入口。
+            cdzl_detected = is_cdzl_gateway_url(env.openai_base_url)
             profiles[0] = profiles[0].model_copy(update={
-                'name': 'OpenAI / 兼容网关',
-                'preset_key': env.openai_preset_key,
+                'name': '超导智联 · 模型网关' if cdzl_detected else 'OpenAI / 兼容网关',
+                'preset_key': CDZL_GATEWAY_PRESET_KEY if cdzl_detected else env.openai_preset_key,
                 'api_key': openai_key,
                 'base_url': env.openai_base_url,
                 'model': env.openai_model,

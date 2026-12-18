@@ -1,5 +1,6 @@
 """SQLite 情节弧仓储（一书多弧以 slug 区分；读写 API 默认 slug=default）。"""
 from __future__ import annotations
+from domain.shared.time_utils import utcnow_iso
 
 from datetime import datetime
 from typing import Optional
@@ -22,13 +23,12 @@ class SqlitePlotArcRepository(PlotArcRepository):
         return self.db.get_connection()
 
     def _now(self) -> str:
-        return datetime.utcnow().isoformat()
+        return utcnow_iso()
 
     def save(self, plot_arc: PlotArc) -> None:
         now = self._now()
         slug = plot_arc.slug or DEFAULT_SLUG
-        conn = self._conn()
-        try:
+        with self.db.transaction() as conn:
             conn.execute(
                 "DELETE FROM plot_arcs WHERE novel_id = ? AND slug = ?",
                 (plot_arc.novel_id.value, slug),
@@ -67,10 +67,6 @@ class SqlitePlotArcRepository(PlotArcRepository):
                         point.tension.value,
                     ),
                 )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
 
     def get_by_novel_id(self, novel_id: NovelId) -> Optional[PlotArc]:
         row = self.db.fetch_one(
@@ -124,11 +120,6 @@ class SqlitePlotArcRepository(PlotArcRepository):
         )
         if not row:
             return
-        conn = self._conn()
-        try:
+        with self.db.transaction() as conn:
             conn.execute("DELETE FROM plot_points WHERE plot_arc_id = ?", (row["id"],))
             conn.execute("DELETE FROM plot_arcs WHERE id = ?", (row["id"],))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise

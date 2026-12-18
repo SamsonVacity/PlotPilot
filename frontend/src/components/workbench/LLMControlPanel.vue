@@ -132,6 +132,15 @@
                 <n-button secondary @click="applyPresetToSelected">应用预设</n-button>
               </div>
               <n-text depth="3" style="font-size: 12px">{{ selectedPreset?.description || '可先套预设，再微调 endpoint。' }}</n-text>
+              <div v-if="cdzlLinks" class="llm-cdzl-links">
+                <span class="llm-cdzl-links-label">超导智联模型管理</span>
+                <a class="llm-cdzl-link" :href="cdzlLinks.models" target="_blank" rel="noopener noreferrer">
+                  模型列表 ↗
+                </a>
+                <a class="llm-cdzl-link" :href="cdzlLinks.tokens" target="_blank" rel="noopener noreferrer">
+                  令牌管理 / 授权 PlotPilot ↗
+                </a>
+              </div>
             </div>
 
             <div class="llm-field">
@@ -182,6 +191,28 @@
               <n-text v-if="fetchedModels.length > 0" depth="3" style="font-size: 11px">
                 已拉取 {{ fetchedModels.length }} 个模型，可输入过滤或直接选择
               </n-text>
+              <div v-if="selectedFetchedModel && hasModelMeta(selectedFetchedModel)" class="llm-model-meta">
+                <n-space :size="6" wrap>
+                  <n-tag v-if="selectedFetchedModel.type" size="tiny" :bordered="false" type="info">
+                    类型 {{ selectedFetchedModel.type }}
+                  </n-tag>
+                  <n-tag v-if="selectedFetchedModel.context_window" size="tiny" :bordered="false">
+                    上下文 {{ formatTokenCount(selectedFetchedModel.context_window) }}
+                  </n-tag>
+                  <n-tag v-if="selectedFetchedModel.max_output" size="tiny" :bordered="false">
+                    最大输出 {{ formatTokenCount(selectedFetchedModel.max_output) }}
+                  </n-tag>
+                  <n-tag v-if="selectedFetchedModel.support_stream === false" size="tiny" :bordered="false" type="warning">
+                    不支持流式
+                  </n-tag>
+                  <n-tag v-if="modelPricingText(selectedFetchedModel)" size="tiny" :bordered="false" type="success">
+                    {{ modelPricingText(selectedFetchedModel) }}
+                  </n-tag>
+                </n-space>
+                <div v-if="selectedFetchedModel.description" class="llm-model-meta-desc">
+                  {{ selectedFetchedModel.description }}
+                </div>
+              </div>
             </div>
 
             <div class="llm-field">
@@ -333,6 +364,74 @@ const fetchedModelOptions = computed(() =>
     value: m.id,
   }))
 )
+
+/** 当前档案选中的模型若在已拉取列表里，展示网关模型管理下发的元数据 */
+const selectedFetchedModel = computed<ModelItem | null>(() => {
+  const modelId = selectedProfile.value?.model
+  if (!modelId) return null
+  return fetchedModels.value.find((m) => m.id === modelId) || null
+})
+
+function formatTokenCount(value?: number | null): string {
+  if (!value || value <= 0) return ''
+  if (value >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(value % 1_000_000 === 0 ? 0 : 1)}M`
+  }
+  if (value >= 1000) {
+    return `${(value / 1000).toFixed(value % 1000 === 0 ? 0 : 1)}K`
+  }
+  return String(value)
+}
+
+function modelPricingText(model: ModelItem): string {
+  const pricing = model.pricing
+  if (!pricing) return ''
+  const currency = (pricing.currency || 'USD').toUpperCase()
+  const symbol = currency === 'USD' ? '$' : currency === 'CNY' ? '¥' : `${currency} `
+  const parts: string[] = []
+  if (pricing.input) parts.push(`输入 ${symbol}${pricing.input}`)
+  if (pricing.output) parts.push(`输出 ${symbol}${pricing.output}`)
+  if (pricing.cache_hit) parts.push(`缓存命中 ${symbol}${pricing.cache_hit}`)
+  if (pricing.image) parts.push(`图片 ${symbol}${pricing.image}/张`)
+  if (!parts.length) return ''
+  const perToken = Boolean(pricing.input || pricing.output || pricing.cache_hit)
+  return `${parts.join(' / ')}（${perToken ? '每 1M tokens' : '每张'}）`
+}
+
+function hasModelMeta(model: ModelItem): boolean {
+  return Boolean(
+    model.type ||
+      model.context_window ||
+      model.max_output ||
+      model.description ||
+      model.support_stream === false ||
+      modelPricingText(model),
+  )
+}
+
+/** 当前档案指向超导智联模型网关时，给出「模型管理 / 令牌管理」深链 */
+const cdzlLinks = computed<{ models: string; tokens: string } | null>(() => {
+  const profile = selectedProfile.value
+  if (!profile) return null
+  const baseUrl = (profile.base_url || '').toLowerCase().replace(/\/+$/, '')
+  const gatewayUrl = (panelData.value?.cdzl_gateway_url || '').toLowerCase().replace(/\/+$/, '')
+  const looksCdzl =
+    profile.preset_key === 'cdzl-gateway' ||
+    Boolean(gatewayUrl && baseUrl.startsWith(gatewayUrl)) ||
+    baseUrl.includes('cdzl.cloud') ||
+    /:18003(\/|$)/.test(baseUrl)
+  if (!looksCdzl) return null
+  const consoleBase = (
+    panelData.value?.cdzl_console_url ||
+    selectedPreset.value?.console_url ||
+    'https://cdzl.cloud/admin/models'
+  ).replace(/\/+$/, '')
+  const sep = consoleBase.includes('?') ? '&' : '?'
+  return {
+    models: `${consoleBase}${sep}tab=models`,
+    tokens: `${consoleBase}${sep}tab=tokens&grant=plotpilot`,
+  }
+})
 
 async function handleFetchModels() {
   if (!selectedProfile.value) return
@@ -488,7 +587,16 @@ function normalizePanelData(raw: unknown): LLMControlPanelData {
       ? { ...defaultRuntimeSummary(), ...(rtIn as Partial<LLMRuntimeSummary>) }
       : defaultRuntimeSummary()
 
-  return { config, presets, runtime }
+  const cdzlGatewayUrl = typeof root.cdzl_gateway_url === 'string' ? root.cdzl_gateway_url : ''
+  const cdzlConsoleUrl = typeof root.cdzl_console_url === 'string' ? root.cdzl_console_url : ''
+
+  return {
+    config,
+    presets,
+    runtime,
+    cdzl_gateway_url: cdzlGatewayUrl,
+    cdzl_console_url: cdzlConsoleUrl,
+  }
 }
 
 function uniqueProfileName(baseName: string): string {
@@ -1000,6 +1108,48 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px;
   align-items: start;
+}
+
+.llm-model-meta {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--n-border-color, rgba(128, 128, 128, 0.2));
+  background: var(--n-color-embedded, rgba(128, 128, 128, 0.06));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.llm-model-meta-desc {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--n-text-color-3);
+  word-break: break-word;
+}
+
+.llm-cdzl-links {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.llm-cdzl-links-label {
+  color: var(--n-text-color-3);
+}
+
+.llm-cdzl-link {
+  color: var(--n-color-target, #4f8cff);
+  text-decoration: none;
+  border-bottom: 1px dashed currentColor;
+  line-height: 1.4;
+}
+
+.llm-cdzl-link:hover {
+  opacity: 0.8;
 }
 
 .llm-advanced {
