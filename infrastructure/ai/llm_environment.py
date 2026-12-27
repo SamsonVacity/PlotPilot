@@ -32,6 +32,8 @@ class LLMEnvironmentSettings:
     ark_api_key: str = ""
     ark_base_url: str = ""
     ark_model: str = ""
+    cdzl_base_url: str = ""
+    cdzl_console_url: str = ""
 
     @classmethod
     def from_env(cls) -> "LLMEnvironmentSettings":
@@ -52,6 +54,8 @@ class LLMEnvironmentSettings:
             ark_api_key=_env_text("ARK_API_KEY"),
             ark_base_url=_env_text("ARK_BASE_URL"),
             ark_model=_env_text("ARK_MODEL"),
+            cdzl_base_url=_env_text("PLOTPILOT_CDZL_BASE_URL"),
+            cdzl_console_url=_env_text("PLOTPILOT_CDZL_CONSOLE_URL"),
         )
 
     @property

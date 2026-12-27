@@ -45,11 +45,10 @@ setup_logging(level=log_level, log_file=log_file)
 
 logger = logging.getLogger(__name__)
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Request, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
-from starlette.requests import Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 import threading
 import signal
 
@@ -59,6 +58,7 @@ from interfaces.runtime import BackendLifecycle, get_backend_lifecycle_settings
 from interfaces.runtime_state import (
     _get_shared_state,
     get_shared_novel_state,
+    shutdown_shared_state,
     update_shared_novel_state,
 )
 
@@ -99,7 +99,6 @@ def _get_lifecycle() -> BackendLifecycle:
             startup_time=STARTUP_TIME,
             start_daemon=_start_autopilot_daemon_thread,
             stop_daemon=_stop_autopilot_daemon_thread,
-            cleanup_orphans=_cleanup_orphan_python_processes,
             stop_async_bridge=_stop_async_bridge,
             stop_background_tasks=_stop_background_task_service,
             stop_persistence_consumer=_stop_persistence_consumer,
@@ -130,7 +129,10 @@ def _stop_persistence_consumer() -> None:
 def _stop_managed_resources() -> None:
     from application.engine.services.resource_manager import shutdown_resource_manager_if_initialized
 
-    shutdown_resource_manager_if_initialized()
+    try:
+        shutdown_resource_manager_if_initialized()
+    finally:
+        shutdown_shared_state()
 
 
 def _get_daemon_manager() -> AutopilotDaemonManager:
@@ -195,12 +197,33 @@ def _register_spa_fallback(created: FastAPI) -> None:
             headers={"Allow": allow_header},
         )
 
+    def _slash_redirect_target(full_path: str) -> str | None:
+        """若补上或去掉末尾斜杠后能匹配已注册接口路由，返回目标相对路径。
+
+        避免兜底路由 {full_path:path} 抢在框架斜杠跳转之前把 /api/v1/novels 之类
+        返回 404 JSON（前端 book-list 列表与新建书籍请求均不带尾斜杠）。
+        """
+        base = full_path.rstrip("/")
+        candidates = ["/" + base + "/"] if not full_path.endswith("/") else ["/" + base]
+        for target in candidates:
+            if target.strip("/") and _known_path_methods(target):
+                return target
+        return None
+
+    def _redirect_response(request, target: str) -> RedirectResponse:
+        query = request.url.query
+        url = target + (f"?{query}" if query else "")
+        return RedirectResponse(url=url, status_code=307)
+
     @created.get("/{full_path:path}", include_in_schema=False)
-    async def spa_fallback(full_path: str):
+    async def spa_fallback(request: Request, full_path: str):
         """SPA fallback — 仅 GET 未匹配路径返回 index.html；保留前缀 404 JSON；已有路径错方法 405。"""
         allowed = _known_path_methods("/" + full_path)
         if allowed:
             return _method_not_allowed(allowed)
+        redirect_target = _slash_redirect_target(full_path)
+        if redirect_target:
+            return _redirect_response(request, redirect_target)
         if _is_reserved_spa_path(full_path):
             return JSONResponse({"error": "Not Found"}, status_code=404)
         index_html = globals().get("_INDEX_HTML", _FRONTEND_DIR / "index.html")
@@ -211,11 +234,14 @@ def _register_spa_fallback(created: FastAPI) -> None:
         methods=["POST", "PUT", "PATCH", "DELETE"],
         include_in_schema=False,
     )
-    async def non_get_fallback(full_path: str):
+    async def non_get_fallback(request: Request, full_path: str):
         """非 GET 未匹配请求：已有路径错方法 405；保留前缀返回 404 JSON；其余 405（不再落到 index.html）。"""
         allowed = _known_path_methods("/" + full_path)
         if allowed:
             return _method_not_allowed(allowed)
+        redirect_target = _slash_redirect_target(full_path)
+        if redirect_target:
+            return _redirect_response(request, redirect_target)
         if _is_reserved_spa_path(full_path):
             return JSONResponse({"error": "Not Found"}, status_code=404)
         return _method_not_allowed(allowed)
@@ -399,11 +425,6 @@ def _start_autopilot_daemon_thread():
     _sync_daemon_compat_state()
 
 
-def _cleanup_orphan_python_processes():
-    """兼容入口：清理 Windows 残留后端进程。"""
-    _get_daemon_manager().cleanup_orphans()
-
-
 def _stop_autopilot_daemon_thread():
     """兼容入口：停止自动驾驶守护进程。"""
     _get_daemon_manager().stop()
@@ -479,9 +500,7 @@ if os.name == "nt":
     try:
         def _sigbreak_handler(signum, frame):
             logger.info("收到 SIGBREAK 信号，强制退出")
-            _stop_autopilot_daemon_thread()
-            logging.shutdown()
-            os._exit(0)
+            _get_lifecycle().windows_forced_shutdown()
 
         signal.signal(signal.SIGBREAK, _sigbreak_handler)
     except (OSError, ValueError, AttributeError):

@@ -45,9 +45,7 @@ class GenerationConfig:
             raise ValueError("Temperature must be between 0.0 and 2.0")
         if self.max_tokens <= 0:
             raise ValueError("max_tokens must be greater than 0")
-        # 夹在 [MIN_OUTPUT_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS]：默认值是**上限**而不是
-        # 下限，否则调用方传小值会被无声抬高（见文件顶部说明）。
-        self.max_tokens = min(max(int(self.max_tokens), MIN_OUTPUT_TOKENS), DEFAULT_MAX_OUTPUT_TOKENS)
+        self.max_tokens = int(self.max_tokens)
 
 
 class GenerationResult:

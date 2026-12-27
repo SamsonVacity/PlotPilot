@@ -5,7 +5,7 @@
       <n-space align="center" :wrap="false">
         <n-button quaternary round @click="goBack">
           <template #icon>
-            <span class="ico-back">←</span>
+            <span class="ico-back"><PpBack /></span>
           </template>
           工作台
         </n-button>
@@ -20,14 +20,14 @@
         <n-button-group>
           <n-button size="small" @click="prevChapter" :disabled="!canPrev">
             <template #icon>
-              <span class="ico-tiny">◀</span>
+              <span class="ico-tiny"><PpChevronLeft /></span>
             </template>
             上一章
           </n-button>
           <n-button size="small" @click="nextChapter" :disabled="!canNext">
             下一章
             <template #icon>
-              <span class="ico-tiny">▶</span>
+              <span class="ico-tiny"><PpChevronRight /></span>
             </template>
           </n-button>
         </n-button-group>
@@ -38,7 +38,7 @@
 
         <n-button size="small" quaternary @click="goCastGraph">关系图</n-button>
 
-        <n-button type="primary" size="small" round :loading="saving" @click="saveContent()" :disabled="!contentDirty">
+        <n-button type="primary" size="small" round :loading="saving" @click="saveContent" :disabled="!contentDirty">
           保存
         </n-button>
       </n-space>
@@ -101,7 +101,7 @@
                   <n-button block :loading="savingAiReview" type="info" secondary @click="runAiReview(true)">
                     生成并写入审定
                   </n-button>
-                  <n-text depth="3" style="font-size: 11px; line-height: 1.45">
+                  <n-text depth="3" style="font-size: var(--font-size-caption); line-height: var(--line-height-title)">
                     基于合并正文（含 chapters/NNN 下分场景 parts）与大纲一句纲；「生成意见」仅填入上方表单项。
                   </n-text>
                 </n-space>
@@ -115,11 +115,11 @@
               </template>
               <n-spin :show="inferenceLoading">
                 <n-space vertical :size="12" style="width: 100%">
-                  <n-alert v-if="inferenceHint" type="info" :title="inferenceHintTitle" style="font-size: 12px">
+                  <n-alert v-if="inferenceHint" type="info" :title="inferenceHintTitle" class="pp-text-label">
                     {{ inferenceHint }}
                   </n-alert>
                   <n-space justify="space-between" align="center">
-                    <n-text depth="3" style="font-size: 12px">
+                    <n-text depth="3" class="pp-text-caption">
                       来自章节元素自动推断的 <code>chapter_inferred</code> 三元组及证据链
                     </n-text>
                     <n-space :size="8">
@@ -163,7 +163,7 @@
                             {{ item.fact.confidence != null ? item.fact.confidence : '—' }}
                           </n-descriptions-item>
                         </n-descriptions>
-                        <n-text depth="3" style="font-size: 11px">证据链（rule / 元素行 / role）</n-text>
+                        <n-text depth="3" class="pp-text-caption">证据链（rule / 元素行 / role）</n-text>
                         <ul class="inf-prov-list">
                           <li v-for="p in item.provenance" :key="p.id">
                             <code>{{ p.rule_id }}</code>
@@ -214,9 +214,10 @@
 </template>
 
 <script setup lang="ts">
-import { parseServerDate } from '@/utils/time'
+import { rememberManuscript } from '@/domain/readingPosition'
+import { Back as PpBack, ChevronLeft as PpChevronLeft, ChevronRight as PpChevronRight } from '@/components/icons'
 import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
-import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useMessage, useDialog } from 'naive-ui'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
@@ -226,6 +227,7 @@ import { useDebouncedTask } from '../composables/useDebouncedTask'
 import { knowledgeGraphApi, type InferenceFactBundle } from '../api/knowledgeGraph'
 import { useStatsStore } from '../stores/statsStore'
 import { formatApiError } from '../utils/apiError'
+import { parseServerDate } from '@/utils/time'
 
 // Status mapping: old API (pending/ok/revise) <-> new API (draft/reviewed/approved)
 const statusToNew = (oldStatus: string): string => {
@@ -289,10 +291,6 @@ const content = ref('')
 const saving = ref(false)
 const saveStatus = ref<'unsaved' | 'saving' | 'saved'>('saved')
 const lastSaveTime = ref('')
-/** 当前已加载到编辑器的章节号（切章时路由参数会先变，保存必须针对旧章节） */
-const loadedChapterId = ref<number | null>(null)
-/** 最近一次成功落盘的内容快照：用于判断"真的还有未保存内容" */
-const lastSavedContent = ref<string | null>(null)
 
 const reviewStatus = ref('pending')
 const reviewMemo = ref('')
@@ -363,12 +361,6 @@ const canNext = computed(() => {
 const createTime = ref('—')
 const updateTime = ref('—')
 
-const formatDateTime = (raw?: string | null): string => {
-  if (!raw) return '—'
-  const d = parseServerDate(raw)
-  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString('zh-CN', { hour12: false })
-}
-
 const toolOptions = [
   { label: '复制全文', key: 'copy' },
   { label: '清空正文', key: 'clear' },
@@ -388,97 +380,34 @@ const handleToolSelect = (key: string) => {
   }
 }
 
-// 保存状态机：
-// - 同一时刻只允许一个保存请求在飞（inFlightSave），期间的再次保存请求记为 pendingSave，
-//   当前请求结束后自动续存最新内容（不再像旧版那样直接 return 丢保存）；
-// - 只有请求返回时 content 仍等于发出的快照，才把状态置为 saved —— 避免保存期间的新输入被误标已保存；
-// - 切章 / 离开路由前调用 flushPendingSave 把未保存内容落盘。
-let inFlightSave: Promise<boolean> | null = null
-let pendingSave = false
-
-const saveContent = async (_fromAutosave = false): Promise<boolean> => {
-  const cid = loadedChapterId.value
-  if (cid == null) return false
-  if (inFlightSave) {
-    pendingSave = true
-    return inFlightSave
-  }
-
-  const run = (async () => {
-    let ok = true
-    for (;;) {
-      pendingSave = false
-      // 已经是最新内容，无需再发请求
-      if (saveStatus.value === 'saved' && content.value === lastSavedContent.value) break
-
-      const snapshot = content.value
-      saveStatus.value = 'saving'
-      try {
-        await chapterApi.updateChapter(slug, cid, {
-          content: snapshot
-        })
-        lastSavedContent.value = snapshot
-        lastSaveTime.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-        updateTime.value = new Date().toLocaleString('zh-CN', { hour12: false })
-        if (content.value === snapshot) {
-          saveStatus.value = 'saved'
-          message.success('已保存')
-        } else {
-          // 保存期间用户又改了内容：保持"未保存"，循环继续落盘最新内容
-          saveStatus.value = 'unsaved'
-          pendingSave = true
-        }
-        // Refresh book stats after successful save
-        statsStore.onChapterSaved(slug, cid)
-      } catch (error) {
-        console.error('Failed to save content:', error)
-        saveStatus.value = 'unsaved'
-        message.error('保存失败，请稍后重试')
-        ok = false
-        pendingSave = false
-        break
-      }
-      if (!pendingSave) break
-    }
-    return ok
-  })()
-
-  inFlightSave = run
+const saveContent = async (fromAutosave = false) => {
+  const cid = chapterId.value
+  if (cid == null || saving.value) return
+  if (fromAutosave && saveStatus.value === 'saved') return
   saving.value = true
+  saveStatus.value = 'saving'
+
   try {
-    return await run
+    await chapterApi.updateChapter(slug, cid, {
+      content: content.value
+    })
+    saveStatus.value = 'saved'
+    lastSaveTime.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    updateTime.value = new Date().toLocaleString('zh-CN', { hour12: false })
+    message.success('已保存')
+    // Refresh book stats after successful save
+    statsStore.onChapterSaved(slug, cid)
+  } catch (error) {
+    console.error('Failed to save content:', error)
+    saveStatus.value = 'unsaved'
+    message.error('保存失败，请稍后重试')
   } finally {
-    if (inFlightSave === run) inFlightSave = null
     saving.value = false
   }
 }
 
-/** 把尚未落盘的内容保存掉（切章 / 离开路由 / 卸载前调用）。 */
-const flushPendingSave = async (): Promise<void> => {
-  autosaveTask.cancel()
-  if (inFlightSave) {
-    try {
-      await inFlightSave
-    } catch {
-      /* 错误已在 saveContent 内提示 */
-    }
-  }
-  if (
-    loadedChapterId.value != null &&
-    (saveStatus.value === 'unsaved' || content.value !== lastSavedContent.value)
-  ) {
-    try {
-      await saveContent(true)
-    } catch {
-      /* 错误已在 saveContent 内提示 */
-    }
-  }
-}
-
 const autosaveTask = useDebouncedTask(
-  async () => {
-    await saveContent(true)
-  },
+  () => saveContent(true),
   runtimePerformance.editor.chapterAutosaveMs,
   {
     onError: error => {
@@ -565,7 +494,6 @@ const loadChapter = async () => {
   if (cid === null) {
     return
   }
-  loadedChapterId.value = cid
 
   // 章节列表用 v1 chapters；旧 /api/book/.../desk 在后端不存在
   const [chaptersList, chapterData, rev, structureResult] = await Promise.allSettled([
@@ -583,17 +511,15 @@ const loadChapter = async () => {
 
   // Handle chapter data API result
   if (chapterData.status === 'fulfilled') {
+    rememberManuscript(slug, chapterId.value)
     content.value = chapterData.value.content || ''
-    lastSavedContent.value = content.value
-    createTime.value = formatDateTime(chapterData.value.created_at)
-    updateTime.value = formatDateTime(chapterData.value.updated_at)
+    if (content.value) {
+      createTime.value = parseServerDate(chapterData.value.created_at).toLocaleString('zh-CN', { hour12: false })
+      updateTime.value = parseServerDate(chapterData.value.updated_at).toLocaleString('zh-CN', { hour12: false })
+    }
     updatePreview(false)
   } else {
     console.error('Failed to load chapter:', chapterData.reason)
-    // 加载失败时清空编辑区，避免把上一章的正文误存进新章节
-    content.value = ''
-    lastSavedContent.value = ''
-    updatePreview(false)
   }
 
   // Handle review API result
@@ -617,7 +543,6 @@ const loadChapter = async () => {
   }
 
   saveStatus.value = 'saved'
-  pendingSave = false
   await loadInferenceEvidence()
 }
 
@@ -695,8 +620,6 @@ watch(
   () => route.params.id,
   async () => {
     if (route.name !== 'Chapter') return
-    // 切章前先把上一章未保存内容落盘（防抖窗口内的输入不能丢）
-    await flushPendingSave()
     autosaveTask.cancel()
     previewTask.cancel()
     pageLoading.value = true
@@ -710,12 +633,6 @@ watch(
     }
   }
 )
-
-// 离开当前路由（返回工作台 / 侧栏跳转 / 浏览器后退）前落盘未保存内容
-onBeforeRouteLeave(async () => {
-  await flushPendingSave()
-  return true
-})
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeySave)
@@ -731,15 +648,6 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeySave)
-  autosaveTask.cancel()
-  previewTask.cancel()
-  // 非路由跳转导致的卸载也尽量把未保存内容落盘
-  if (
-    loadedChapterId.value != null &&
-    (saveStatus.value === 'unsaved' || content.value !== lastSavedContent.value)
-  ) {
-    void flushPendingSave()
-  }
 })
 </script>
 
@@ -747,8 +655,8 @@ onUnmounted(() => {
 .inf-prov-list {
   margin: 0;
   padding-left: 18px;
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: var(--font-size-label);
+  line-height: var(--line-height-ui);
 }
 
 .chapter-spin {
@@ -788,16 +696,16 @@ onUnmounted(() => {
 
 .chapter-heading {
   margin: 0;
-  font-size: 17px;
-  font-weight: 600;
+  font-size: var(--font-size-title);
+  font-weight: var(--font-weight-strong);
 }
 
 .ico-back {
-  font-size: 15px;
+  font-size: var(--font-size-section);
 }
 
 .ico-tiny {
-  font-size: 10px;
+  font-size: var(--font-size-section);
   opacity: 0.8;
 }
 
@@ -806,20 +714,19 @@ onUnmounted(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 14px 16px;
+  padding: 20px clamp(16px, 3vw, 40px);
   background: var(--app-surface);
 }
 
 .content-editor {
   flex: 1;
   min-height: 0;
-  font-size: 16px;
-  line-height: 1.85;
 }
 
 .content-editor :deep(textarea) {
-  font-family: 'Source Han Serif SC', 'Noto Serif SC', Georgia, serif;
-  line-height: 1.85;
+  font: var(--type-manuscript);
+  letter-spacing: var(--tracking-prose);
+  padding-inline: max(10px, calc((100% - var(--pp-reading-width)) / 2));
 }
 
 .editor-footer {
@@ -852,14 +759,16 @@ onUnmounted(() => {
 }
 
 .preview-content {
-  font-size: 14px;
+  font: var(--type-manuscript);
+  letter-spacing: var(--tracking-prose);
+  max-width: var(--pp-reading-width); margin:auto;
 }
 
 .review-panel {
   height: 100%;
   min-height: 0;
   padding: 12px 14px;
-  background: linear-gradient(180deg, var(--app-surface-subtle) 0%, rgba(99, 102, 241, 0.06) 100%);
+  background: var(--app-surface-subtle);
   border-left: 1px solid var(--app-border);
 }
 
@@ -880,12 +789,12 @@ onUnmounted(() => {
 }
 
 .meta-line {
-  font-size: 13px;
+  font-size: var(--font-size-label);
 }
 
 .meta-mono {
-  font-family: ui-monospace, Consolas, monospace;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-caption);
   word-break: break-all;
 }
 </style>

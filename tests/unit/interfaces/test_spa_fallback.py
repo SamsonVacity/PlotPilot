@@ -82,3 +82,43 @@ def test_delete_get_only_api_route_returns_405(tmp_path, monkeypatch):
     resp = client.delete("/api/v1/ping")
     assert resp.status_code == 405
     assert "GET" in resp.headers.get("allow", "")
+
+
+def test_get_novels_without_trailing_slash_redirects_307(tmp_path, monkeypatch):
+    index_html = tmp_path / "index.html"
+    index_html.write_text("<html>spa</html>", encoding="utf-8")
+    monkeypatch.setattr(main_module, "_INDEX_HTML", index_html)
+    app = FastAPI(redirect_slashes=True)
+
+    @app.get("/api/v1/novels/")
+    async def list_novels():
+        return [{"id": "n1"}]
+
+    main_module._register_spa_fallback(app)
+    client = TestClient(app)
+    r = client.get("/api/v1/novels?pageSize=5", follow_redirects=False)
+    assert r.status_code == 307
+    assert r.headers["location"] == "/api/v1/novels/?pageSize=5"
+    r2 = client.get("/api/v1/novels")
+    assert r2.status_code == 200
+    assert r2.json() == [{"id": "n1"}]
+
+
+def test_post_novels_without_trailing_slash_redirects_307_preserving_body(tmp_path, monkeypatch):
+    index_html = tmp_path / "index.html"
+    index_html.write_text("<html>spa</html>", encoding="utf-8")
+    monkeypatch.setattr(main_module, "_INDEX_HTML", index_html)
+    app = FastAPI(redirect_slashes=True)
+
+    @app.post("/api/v1/novels/")
+    async def create_novel(payload: dict):
+        return {"received": payload}
+
+    main_module._register_spa_fallback(app)
+    client = TestClient(app)
+    r = client.post("/api/v1/novels", json={"title": "新书"}, follow_redirects=False)
+    assert r.status_code == 307
+    assert r.headers["location"] == "/api/v1/novels/"
+    r2 = client.post("/api/v1/novels", json={"title": "新书"})
+    assert r2.status_code == 200
+    assert r2.json() == {"received": {"title": "新书"}}

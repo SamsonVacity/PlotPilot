@@ -77,7 +77,7 @@ export const apiRoutes = {
     events: (novelId: string) => withQuery(fetchRootPath('dag', 'events'), { novel_id: novelId }),
   },
   monitor: {
-    voiceDrift: (novelId: string) => fetchRootPath('novels', novelId, 'monitor', 'voice-drift'),
+    voiceDrift: (novelId: string) => fetchRootPath('novels', novelId, 'voice', 'drift'),
     tensionCurve: (novelId: string) => fetchRootPath('novels', novelId, 'monitor', 'tension-curve'),
   },
 }
