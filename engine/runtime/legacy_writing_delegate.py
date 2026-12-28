@@ -6,20 +6,29 @@ from __future__ import annotations
 
 import logging
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from application.ai_invocation.autopilot.intents import AutopilotInvocationIntent
 from application.ai_invocation.autopilot.materializers import ChapterContextMaterializer
 from application.ai_invocation.autopilot.orchestrator import AutopilotInvocationOrchestrator
 from application.ai_invocation.autopilot.policy import AutopilotInvocationPolicyResolver
-from application.ai_invocation.autopilot.publisher import AutopilotSessionPublisher
 from domain.ai.services.llm_service import GenerationConfig
 from domain.novel.entities.novel import Novel, NovelStage, AutopilotStatus
 from domain.novel.entities.chapter import ChapterStatus
 from domain.novel.value_objects.novel_id import NovelId
-from domain.structure.story_node import StoryNode
 
 logger = logging.getLogger(__name__)
+
+_SENTENCE_ENDINGS = tuple("。！？…）】》\"'』」”’")
+
+
+def _interrupted_draft(content: str) -> str:
+    """停写时只去掉末尾的半句。若截断会丢掉六成以上正文，保留原稿。"""
+    text = content.strip()
+    if text.endswith(_SENTENCE_ENDINGS):
+        return text
+    last = max(text.rfind(mark) for mark in "。！？…")
+    return text[:last + 1] if last > len(text) * 0.4 else text
 
 
 def _get_autopilot_orchestrator(host: Any) -> AutopilotInvocationOrchestrator:
@@ -123,7 +132,7 @@ def _build_adopted_chapter_plan(
     )
 
 
-async def run_legacy_writing(host: Any, novel: Novel) -> None:
+async def run_legacy_writing(host: Any, novel: Novel, *, session=None) -> None:
     """Legacy 写作（节拍级生成 + 断点续写）— host 提供基础设施 helper"""
     if not host._is_still_running(novel):
         return
@@ -162,9 +171,8 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
     current_chapters = novel.current_auto_chapters or 0
 
     if current_chapters >= target_chapters:
-        logger.info(f"[{novel.novel_id}] 已达到目标章节数 {target_chapters} 章，全托管完成")
-        novel.autopilot_status = AutopilotStatus.STOPPED
-        novel.current_stage = NovelStage.COMPLETED
+        from engine.runtime.narrative_progress_guard import enforce_progress
+        await enforce_progress(host, novel, force_limit=True)
         return
 
     if current_chapters >= max_chapters:
@@ -184,7 +192,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
         logger.info(f"[{novel.novel_id}] 上章张力≥80（raw={raw_tension}），触发余韵章")
 
     # 3. 找下一个未写章节
-    next_chapter_node = await host._find_next_unwritten_chapter_async(novel)
+    next_chapter_node = session.node if session is not None else await host._find_next_unwritten_chapter_async(novel)
     if not next_chapter_node:
         # 🔥 修复：找不到下一章时，检查当前幕是否全部写完
         if await host._current_act_fully_written(novel):
@@ -204,6 +212,12 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
     host._sync_novel_current_act_from_chapter_story_node(novel, next_chapter_node)
     host._cache_stats_to_shared_memory(novel)
     outline = next_chapter_node.outline or next_chapter_node.description or next_chapter_node.title
+
+    async def write_content(content, status):
+        if session is not None:
+            session.submit(status, content=content, outline=outline)
+        else:
+            await host._upsert_chapter_content(novel, next_chapter_node, content, status=status)
 
     # 合并分章叙事节拍
     if host.knowledge_service:
@@ -346,6 +360,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
                 pending_plan
                 and isinstance(pending_plan, dict)
                 and str(pending_chapter or "") == str(chapter_num)
+                and (session is None or shared_state.get("autopilot_pending_chapter_revision") == session.input_revision())
             ):
                 chapter_plan = _build_adopted_chapter_plan(
                     payload=pending_plan,
@@ -453,6 +468,8 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
                         metadata={
                             "source": "legacy_writing_delegate",
                             "beat_sheet_present": bool(beat_sheet_json),
+                            "writing_binding": session.binding() if session else None,
+                            "writing_input_revision": session.input_revision() if session else None,
                         },
                     )
                 )
@@ -557,6 +574,8 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
         return
 
     # 6. 节拍级生成 + 断点续写 + 完整性保证
+    if session is not None:
+        session.submit("validate")
     start_beat = novel.current_beat_index or 0
     entry_start_beat = start_beat  # 记录本轮入口节拍索引，用于死锁检测
     beats_completed = getattr(novel, 'beats_completed', False)
@@ -575,7 +594,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
     already_audited = (
         getattr(novel, 'last_audit_chapter_number', None) == chapter_num
     )
-    if existing_chapter and existing_chapter.status == ChapterStatus.COMPLETED:
+    if existing_content and existing_chapter and existing_chapter.status == ChapterStatus.COMPLETED:
         if already_audited:
             # 审计完的 completed 章节，直接跳过（下一轮 _find_next_unwritten_chapter_async 会跳过 completed）
             logger.info(
@@ -603,16 +622,14 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
             )
             # 🔥 关键修复：强制直接写 DB 确保章节状态为 completed
             # 这样下一轮 _find_next_unwritten_chapter_async 就不会再找到这一章
-            if existing_chapter:
+            if existing_chapter and session is None:
                 # 🔥 核心修复：使用独立短连接写入 completed 状态
                 host._save_chapter_ephemeral(
                     novel.novel_id.value, chapter_num,
                     status="completed",
                 )
             else:
-                await host._upsert_chapter_content(
-                    novel, next_chapter_node, existing_content, status="completed"
-                )
+                await write_content(existing_content, "completed")
             # return 让下一轮主循环重新进入 _handle_writing
             # 此时 DB 中章节已是 completed，_find_next_unwritten_chapter_async 会跳过它
             return
@@ -632,9 +649,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
                 f"[{novel.novel_id}] 章节 {chapter_num} 已有 {len(existing_content)} 字 "
                 f"(达标 {int(len(existing_content) / target_word_count * 100)}%)，直接标记完成"
             )
-            await host._upsert_chapter_content(
-                novel, next_chapter_node, existing_content, status="completed"
-            )
+            await write_content(existing_content, "completed")
             novel.current_auto_chapters = (novel.current_auto_chapters or 0) + 1
             novel.current_chapter_in_act += 1
             novel.current_beat_index = 0
@@ -700,6 +715,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
         converge_threshold=novel.generation_prefs.conductor_converge_threshold,
         land_threshold=novel.generation_prefs.conductor_land_threshold,
     )
+    conductor.current_index = start_beat
     # 如果有已存在内容，先同步
     if existing_content:
         conductor.used = len(existing_content)
@@ -750,25 +766,8 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
                 logger.info(f"[{novel.novel_id}] 用户已停止，中断本章（节拍 {i + 1}/{len(beats)} 前）")
                 # 保存已完成的内容和节拍索引
                 if accumulated_content.strip():
-                    # 流式被中断时，最后一个节拍可能在句子中间被截断。
-                    # 截断到最近的句子边界，避免残篇以半句结尾落盘。
-                    safe_content = accumulated_content.strip()
-                    if not re.search(r'[。！？…）】》""\'』」]$', safe_content):
-                        last_ender = max(
-                            safe_content.rfind('。'),
-                            safe_content.rfind('！'),
-                            safe_content.rfind('？'),
-                            safe_content.rfind('…'),
-                        )
-                        if last_ender > len(safe_content) * 0.4:
-                            safe_content = safe_content[:last_ender + 1]
-                            logger.info(
-                                f"[{novel.novel_id}] 🔪 中断截断：{len(accumulated_content.strip())} "
-                                f"→ {len(safe_content)} 字（截至句尾）"
-                            )
-                    await host._upsert_chapter_content(
-                        novel, next_chapter_node, safe_content, status="draft"
-                    )
+                    safe_content = _interrupted_draft(accumulated_content)
+                    await write_content(safe_content, "draft")
                     novel.current_beat_index = i  # 记录当前节拍索引，下次从断点继续
                     host._flush_novel(novel)
                     logger.info(
@@ -781,7 +780,10 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
 
             # 🧠 V3 CoT 桥接：从预计算字典取桥接对象（由上一节拍完成后异步计算）
             _cot_bridge = _beat_cot_bridges.get(i)
-            beat_prompt = host.context_builder.build_beat_prompt(beat, i, len(beats), beat_bridge=_cot_bridge)
+            from copy import copy
+            budgeted_beat = copy(beat)
+            budgeted_beat.target_words = adjusted_target
+            beat_prompt = host.context_builder.build_beat_prompt(budgeted_beat, i, len(beats), beat_bridge=_cot_bridge)
 
             # 🔗 V2：注入上一节拍的衔接诊断提示（如果有且无 CoT 桥接时）
             if not _cot_bridge and hasattr(novel, '_beat_continuity_hint') and novel._beat_continuity_hint:
@@ -790,7 +792,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
 
             # ★ Phase 0: 中间件 pre_beat 钩子（连贯性/过渡/能量免疫）
             mw_ctx.beat_index = i
-            mw_ctx.beat = beat
+            mw_ctx.beat = budgeted_beat
             mw_ctx.original_adjusted_target = adjusted_target
             mw_ctx.phase = signal.phase.value
             mw_ctx.accumulated_content = accumulated_content
@@ -951,9 +953,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
                         writing_substep="persisting",
                         writing_substep_label="节拍内容落盘",
                     )
-                    await host._upsert_chapter_content(
-                        novel, next_chapter_node, accumulated_content, status="draft"
-                    )
+                    await write_content(accumulated_content, "draft")
                     write_counter = 0
                     logger.debug(f"[{novel.novel_id}] 批量写入，当前 {len(accumulated_content)} 字")
 
@@ -1018,7 +1018,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
             host._flush_novel(novel)
             return
         chapter_content = beat_content
-        await host._upsert_chapter_content(novel, next_chapter_node, chapter_content, status="draft")
+        await write_content(chapter_content, "draft")
 
     if not host._is_still_running(novel):
         logger.info(f"[{novel.novel_id}] 用户已停止，本章不标记完成")
@@ -1053,9 +1053,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
     beats_completion_ratio = beats_completed_count / max(total_beats_count, 1)
 
     # 检测内容是否完整（以句号等结束符结尾）
-    import re
-    ending_pattern = r'[。！？…）】》"\'』」]$'
-    content_complete = bool(re.search(ending_pattern, chapter_content.strip()))
+    content_complete = chapter_content.rstrip().endswith(_SENTENCE_ENDINGS)
 
     # 主阈值：72% 以下视为「明显未写满」；88% 视为「字数达标」
     min_word_threshold = int(target_word_count * 0.72)
@@ -1083,9 +1081,6 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
                 f"(字数 {actual_word_count}，约 {int(actual_word_count / target_word_count * 100)}%)"
             )
             should_complete = True
-            completion_reason = (
-                f"节拍完成+内容完整 (字数 {int(actual_word_count / target_word_count * 100)}%)"
-            )
         elif all_beats_exhausted_no_progress and actual_word_count > 0:
             # 节拍已全部耗尽，本轮无法产出新内容。
             # 优先策略：清除现有 draft 内容，重置节拍索引，下一轮从第 0 拍重新生成。
@@ -1101,10 +1096,10 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
                     f"清除 draft 内容并从第 0 拍重写（第 {rewrite_count + 1}/{MAX_REWRITE} 次）"
                 )
                 # 清除章节内容，让下一轮从零开始生成
-                host._save_chapter_ephemeral(
-                    novel.novel_id.value, chapter_num,
-                    content="", status="draft", word_count=0
-                )
+                if session is not None:
+                    await write_content("", "draft")
+                else:
+                    host._save_chapter_ephemeral(novel.novel_id.value, chapter_num, content="", status="draft", word_count=0)
                 novel.current_beat_index = 0
                 novel.beats_completed = False
                 host._flush_novel(novel)
@@ -1117,9 +1112,6 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
                     f"({actual_word_count}/{target_word_count})，强制放行以打破死循环"
                 )
                 should_complete = True
-                completion_reason = (
-                    f"重写{MAX_REWRITE}次后强制放行 ({int(actual_word_count / target_word_count * 100)}%)"
-                )
         else:
             logger.warning(
                 f"[{novel.novel_id}] 第 {chapter_num} 章字数不足：{actual_word_count} 字 "
@@ -1131,7 +1123,6 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
             return
     else:
         should_complete = False
-        completion_reason = ""
 
     if not should_complete:
         # 字数达标：无节拍或节拍全部有产出才可放行（避免只写了前几拍就停）
@@ -1145,11 +1136,9 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
                 )
             else:
                 should_complete = True
-                completion_reason = f"字数达标 ({int(actual_word_count / target_word_count * 100)}%)"
         elif total_beats_count == 0 and content_complete and actual_word_count >= min_word_threshold:
             # 降级：无节拍拆分时仅看字数与句末完整
             should_complete = True
-            completion_reason = f"单段生成+内容完整 ({int(actual_word_count / target_word_count * 100)}%)"
         elif (
             has_high_energy_beat
             and content_complete
@@ -1158,7 +1147,6 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
         ):
             # 高能章：仍须写满全部节拍，且不低于 72%
             should_complete = True
-            completion_reason = f"高能节拍+全拍完成+内容完整 ({int(actual_word_count / target_word_count * 100)}%)"
             logger.info(
                 f"[{novel.novel_id}] 高能豁免放行：爽点章全拍完成，{actual_word_count} 字"
             )
@@ -1169,7 +1157,6 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
             and beats_completion_ratio >= 1.0
         ):
             should_complete = True
-            completion_reason = f"悬念收尾+全拍完成 ({int(actual_word_count / target_word_count * 100)}%)"
             logger.info(
                 f"[{novel.novel_id}] 悬念章全拍完成放行，{actual_word_count} 字"
             )
@@ -1179,7 +1166,6 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
             and actual_word_count >= min_word_threshold
         ):
             should_complete = True
-            completion_reason = f"节拍完成+内容完整 ({int(actual_word_count / target_word_count * 100)}%)"
             logger.info(
                 f"[{novel.novel_id}] 弹性放行：所有节拍已有产出，{actual_word_count} 字"
             )
@@ -1215,7 +1201,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
     host._beat_exhausted_rewrite_count.pop((novel.novel_id.value, chapter_num), None)
 
     # 🔗 衔接引擎：章节完成后自检衔接度（非第 1 章）
-    # 如果衔接度 < 0.6，自动修整首段（最多 2 轮）
+    # 默认只告警；显式启用自动修整策略时才改写首段。
     if chapter_num > 1:
         # ★ 子步骤状态：衔接自检
         host._update_shared_state(
@@ -1246,7 +1232,7 @@ async def run_legacy_writing(host: Any, novel: Novel) -> None:
         writing_substep="chapter_persist",
         writing_substep_label="章节落盘",
     )
-    await host._upsert_chapter_content(novel, next_chapter_node, chapter_content, status="completed")
+    await write_content(chapter_content, "completed")
 
     # 🔥 落库后用短连接读真实聚合，刷新 /status 缓存（与接口 SQL 一致）
     st = host._read_chapter_stats_ephemeral(novel.novel_id.value)

@@ -182,9 +182,6 @@ class InMemoryVariableHubRepository:
     def add_definition(self, definition: VariableDefinition) -> None:
         self.definitions[definition.key] = definition
 
-    def set_value(self, value: VariableValue) -> None:
-        self.values[(value.key, value.context_key)] = value
-
     def write_value(self, write: VariableWrite) -> VariableValue:
         existing = self.values.get((write.key, write.context_key))
         version = (existing.version_number + 1) if existing else 1
@@ -282,7 +279,7 @@ class InMemoryVariableHubRepository:
                 )
         return rows
 
-    def set_value(self, value: VariableValue | VariableWrite) -> VariableValue | None:  # type: ignore[override]
+    def set_value(self, value: VariableValue | VariableWrite) -> VariableValue | None:
         if isinstance(value, VariableWrite):
             return self.write_value(value)
         clean_value = sanitize_variable_value(value.key, value.value)
@@ -525,12 +522,8 @@ class VariableResolver:
                 aliases.setdefault(public_alias, aliases[alias])
                 raw_aliases.setdefault(public_alias, raw_aliases.get(alias, aliases[alias]))
                 lineage.setdefault(public_alias, lineage.get(alias, "alias"))
-                if alias in resolved_from_hub:
-                    resolved_from_hub.add(public_alias)
-                    snapshot_values.setdefault(
-                        public_alias,
-                        snapshot_values.get(alias, raw_aliases.get(alias, aliases[alias])),
-                    )
+                # Public aliases are render-only. Snapshot the original binding once,
+                # with its source path and scope, even when several aliases render it.
 
         for alias, value in aliases.items():
             binding = binding_by_alias.get(alias)
@@ -542,9 +535,16 @@ class VariableResolver:
             if not self._is_snapshot_value_present(snapshot_value):
                 continue
             definition = self._repository.get_definition(binding.variable_key) if binding and binding.variable_key else None
+            # Older packages bind the fully qualified setup key directly. Retain
+            # variable_key for provenance while exposing the same short name as the template.
+            snapshot_alias = alias
+            if binding and alias == binding.variable_key and alias in VARIABLE_KEY_ALIASES:
+                short = alias.rsplit(".", 1)[-1]
+                if short not in binding_by_alias and aliases.get(short) == value:
+                    snapshot_alias = short
             snapshot_items.append(
                 self._snapshot_item(
-                    alias,
+                    snapshot_alias,
                     snapshot_value,
                     binding,
                     "variable_hub",
@@ -609,8 +609,8 @@ class VariableResolver:
             "display_name": display_name,
             "value": value,
             "type": VariableResolver._infer_type(value),
-            "scope": binding.scope if binding and binding.scope else VariableResolver._infer_scope(variable_key),
-            "stage": binding.stage if binding and binding.stage else VariableResolver._infer_stage(variable_key),
+            "scope": binding.scope if binding and binding.scope not in ("", None, "runtime") else VariableResolver._infer_scope(variable_key),
+            "stage": binding.stage if binding and binding.stage not in ("", None, "runtime") else VariableResolver._infer_stage(variable_key),
             "source": "variable_hub" if lineage == "variable_hub" else (binding.source if binding and binding.source else lineage),
             "variable_key": variable_key,
             "required": bool(binding.required) if binding else False,
@@ -687,6 +687,8 @@ class VariableResolver:
             for item in snapshot_items
             if str(item.get("variable_key") or item.get("key") or "")
         }
+        for key in tuple(seen_keys):
+            seen_keys.update(VARIABLE_KEY_ALIASES.get(key, ()))
         try:
             current_values = self._repository.list_current_values(context_key)  # type: ignore[attr-defined]
         except Exception:

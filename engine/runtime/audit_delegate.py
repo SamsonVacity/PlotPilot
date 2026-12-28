@@ -403,11 +403,11 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
             )
         except Exception as e:
             logger.warning(f"[{novel.novel_id}] 章后管线失败（降级旧逻辑）：{e}")
-            drift_result = host._legacy_auditing_tasks_and_voice(
+            drift_result = await host._legacy_auditing_tasks_and_voice(
                 novel, chapter_num, content, chapter_id
-        )
+            )
     else:
-        drift_result = host._legacy_auditing_tasks_and_voice(
+        drift_result = await host._legacy_auditing_tasks_and_voice(
             novel, chapter_num, content, chapter_id
         )
 
@@ -552,19 +552,23 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
         anti_assessment = getattr(
             getattr(anti_report, "metrics", None), "overall_assessment", None
         )
-    anti_ai_severe = anti_assessment == "严重"
+    from application.engine.services.audit_snapshot import audit_snapshot, chapter_warnings, requires_style_review
+    from application.engine.services.style_review import style_review
 
-    pause_gate = (not auto) and (
-        bool(getattr(prefs, "pause_after_each_chapter_audit", False))
-        or (
-            bool(getattr(prefs, "audit_pause_on_hard_fail", False))
-            and hard_fail
-        )
-        or (
-            bool(getattr(prefs, "audit_pause_on_anti_ai_severe", False))
-            and anti_ai_severe
-        )
+    previous = getattr(novel, "last_audit_issues", [])
+    hold = await style_review(
+        prefs, anti_report, content, chapter_num, previous, getattr(host, "llm_service", None),
     )
+    novel.last_audit_issues = chapter_warnings(
+        previous, drift_result, anti_assessment, voice_alert=hard_voice, style_hold=hold,
+        custom_threshold=prefs.audit_pause_on_anti_ai_severe and prefs.audit_style_threshold is not None,
+    )
+
+    style_hold = requires_style_review(prefs, novel.last_audit_issues)
+    pause_gate = style_hold or (not auto and (
+        bool(getattr(prefs, "pause_after_each_chapter_audit", False))
+        or (bool(getattr(prefs, "audit_pause_on_hard_fail", False)) and hard_fail)
+    ))
 
     novel.audit_progress = None  # 审计完成，清除进度标记
     novel.current_beat_index = 0  # 🔥 重置节拍索引，下一章从节拍 0 开始
@@ -587,13 +591,12 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
     if pause_gate:
         novel.current_stage = NovelStage.PAUSED_FOR_REVIEW
         logger.info(
-            "[%s] 章末审阅闸门：进入 paused_for_review（每章一停=%s，硬伤停机=%s，Anti-AI严重=%s；"
+            "[%s] 章末审阅闸门：进入 paused_for_review（每章一停=%s，硬伤停机=%s，文风复核=%s；"
             "narrative_ok=%s hard_voice=%s tension_evaluated=%s assessment=%s）",
             novel.novel_id.value,
             getattr(prefs, "pause_after_each_chapter_audit", False),
             bool(getattr(prefs, "audit_pause_on_hard_fail", False)) and hard_fail,
-            bool(getattr(prefs, "audit_pause_on_anti_ai_severe", False))
-            and anti_ai_severe,
+            style_hold,
             drift_result.get("narrative_sync_ok", True),
             hard_voice,
             drift_result.get("tension_evaluated", False),
@@ -603,9 +606,8 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
         novel.current_stage = NovelStage.WRITING
 
     if book_done and not pause_gate:
-        logger.info(f"[{novel.novel_id}] 全书完成，共 {completed_count} 章")
-        novel.autopilot_status = AutopilotStatus.STOPPED
-        novel.current_stage = NovelStage.COMPLETED
+        from engine.runtime.narrative_progress_guard import enforce_progress
+        await enforce_progress(host, novel, force_limit=True)
     elif book_done and pause_gate:
         logger.info(
             "[%s] 全书已完成 %s 章，但章末闸门打开：保持待审阅，恢复后继续结束流程",
@@ -623,8 +625,8 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
             "similarity_score": drift_result.get("similarity_score"),
             "completed_chapters": completed_count,
             "target_chapters": novel.target_chapters,
-            "is_completed": book_done and not pause_gate,
-            "paused_for_review": pause_gate,
+            "is_completed": novel.current_stage == NovelStage.COMPLETED,
+            "paused_for_review": novel.current_stage == NovelStage.PAUSED_FOR_REVIEW,
             "hard_fail": hard_fail,
             "anti_ai_assessment": anti_assessment,
         },
@@ -644,6 +646,9 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
         audit_progress=None,
         current_beat_index=0,  # 🔥 同步重置节拍索引到共享内存
         current_auto_chapters=novel.current_auto_chapters,  # 🔥 同步已完成章节数
+        last_chapter_audit=audit_snapshot(vars(novel)),
+        **({"writing_substep": "audit_review"} if pause_gate else {}),
+        last_audit_issues=novel.last_audit_issues,
         last_audit_chapter_number=novel.last_audit_chapter_number,
         last_audit_similarity=novel.last_audit_similarity,
         last_audit_drift_alert=novel.last_audit_drift_alert,
@@ -674,13 +679,16 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
     # 🔥 核心修复：novel_repository.save() 改为独立短连接写入
     # 原因：repository.save() 使用线程本地长连接，写锁持有时间不可控
     # 在守护进程（multiprocessing.Process）中，这会阻塞 API 进程的所有 DB 操作
-    host._save_novel_ephemeral(novel)
+    host._save_novel_ephemeral(novel, finishing_audit=True)
     logger.info(f"[{novel.novel_id}] 审计完成，状态已落盘")
 
     # 🔥 审计完成：同步编年史+故事线到共享内存
     # narrative_sync 会更新故事线进度到 DB，这里重新加载确保共享内存同步
     host._sync_chronicles_to_shared_memory(novel.novel_id.value)
     host._sync_storylines_to_shared_memory(novel.novel_id.value)
+
+    if style_hold or novel.autopilot_status == AutopilotStatus.STOPPED:
+        return
 
     # 🔗 衔接引擎：审计完成后提取章节桥段（供下一章首段衔接使用）
     await host._extract_chapter_bridge(novel.novel_id.value, chapter_num, content)

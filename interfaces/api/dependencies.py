@@ -31,7 +31,7 @@ from infrastructure.persistence.database.sqlite_foreshadowing_repository import 
 from infrastructure.persistence.database.sqlite_timeline_repository import SqliteTimelineRepository
 from infrastructure.persistence.database.sqlite_confluence_point_repository import SqliteConfluencePointRepository
 from infrastructure.ai.config.settings import Settings
-from infrastructure.ai.provider_factory import DynamicLLMService, LLMProviderFactory
+from infrastructure.ai.provider_factory import LLMProviderFactory
 from application.ai.llm_control_service import LLMControlService
 
 from application.core.services.novel_service import NovelService
@@ -191,10 +191,16 @@ def get_chapter_scene_repository():
     return ChapterSceneRepository(get_db_path())
 
 
+@lru_cache(maxsize=1)
+def _triple_repository_for(db):
+    """同一个数据库复用仓储，测试或切换数据目录时不跨库复用。"""
+    from infrastructure.persistence.database.triple_repository import TripleRepository
+    return TripleRepository(db)
+
+
 def get_character_narrative_kernel():
     """获取角色叙事内核（统一选角、上下文锁、章后对账与角色 read model）。"""
     from application.character.services.character_narrative_kernel import CharacterNarrativeKernel
-    from infrastructure.persistence.database.triple_repository import TripleRepository
     from infrastructure.persistence.database.sqlite_character_state_repository import SqliteCharacterStateRepository
     from infrastructure.persistence.database.sqlite_narrative_debt_repository import SqliteNarrativeDebtRepository
 
@@ -204,7 +210,7 @@ def get_character_narrative_kernel():
         bible_repository=get_bible_repository(),
         chapter_element_repository=get_chapter_element_repository(),
         story_node_repository=get_story_node_repository(),
-        triple_repository=TripleRepository(db),
+        triple_repository=_triple_repository_for(db),
         character_state_repository=SqliteCharacterStateRepository(db),
         debt_repository=SqliteNarrativeDebtRepository(db),
         unified_character_repository=get_unified_character_repository(),
@@ -224,14 +230,13 @@ def get_character_projection_service():
     from application.memory.services.character_projection_service import CharacterProjectionService
     from infrastructure.persistence.database.sqlite_character_state_repository import SqliteCharacterStateRepository
     from infrastructure.persistence.database.sqlite_narrative_debt_repository import SqliteNarrativeDebtRepository
-    from infrastructure.persistence.database.triple_repository import TripleRepository
 
     db = get_database()
     return CharacterProjectionService(
         memory_service=get_narrative_memory_service(),
         unified_character_repository=get_unified_character_repository(),
         character_state_repository=SqliteCharacterStateRepository(db),
-        triple_repository=TripleRepository(db),
+        triple_repository=_triple_repository_for(db),
         debt_repository=SqliteNarrativeDebtRepository(db),
     )
 
@@ -364,7 +369,6 @@ def get_chapter_service() -> ChapterService:
 def get_background_task_service():
     """单例后台任务队列（API 进程内）：文风；章末 bundle（叙事+三元组+伏笔+故事线+张力+对话+剧情点）与管线同源单次 LLM。"""
     from application.engine.services.background_task_service import BackgroundTaskService
-    from infrastructure.persistence.database.triple_repository import TripleRepository
     from infrastructure.persistence.database.sqlite_storyline_repository import SqliteStorylineRepository
     from infrastructure.persistence.database.sqlite_narrative_event_repository import SqliteNarrativeEventRepository
     from infrastructure.persistence.database.connection import get_database
@@ -374,7 +378,7 @@ def get_background_task_service():
         voice_drift_service=get_voice_drift_service(),
         llm_service=get_llm_service(),
         foreshadowing_repo=get_foreshadowing_repository(),
-        triple_repository=TripleRepository(db),
+        triple_repository=_triple_repository_for(db),
         knowledge_service=get_knowledge_service(),
         chapter_indexing_service=get_chapter_indexing_service(),
         storyline_repository=SqliteStorylineRepository(db),
@@ -400,7 +404,6 @@ def get_chapter_aftermath_pipeline():
     叙事/向量、文风、KG 推断；三元组与伏笔、故事线、张力、对话、剧情点、因果边、人物状态、债务在叙事同步中一次 LLM 落库。
     """
     from application.engine.services.chapter_aftermath_pipeline import ChapterAftermathPipeline
-    from infrastructure.persistence.database.triple_repository import TripleRepository
     from infrastructure.persistence.database.sqlite_storyline_repository import SqliteStorylineRepository
     from infrastructure.persistence.database.sqlite_narrative_event_repository import SqliteNarrativeEventRepository
     from infrastructure.persistence.database.sqlite_causal_edge_repository import SqliteCausalEdgeRepository
@@ -445,7 +448,7 @@ def get_chapter_aftermath_pipeline():
         chapter_indexing_service=get_chapter_indexing_service(),
         llm_service=get_llm_service(),
         voice_drift_service=get_voice_drift_service(),
-        triple_repository=TripleRepository(db),
+        triple_repository=_triple_repository_for(db),
         foreshadowing_repository=get_foreshadowing_repository(),
         storyline_repository=SqliteStorylineRepository(db),
         chapter_repository=get_chapter_repository(),
@@ -513,9 +516,8 @@ def get_bible_service() -> BibleService:
         BibleService 实例
     """
     from application.world.services.bible_location_triple_sync import BibleLocationTripleSyncService
-    from infrastructure.persistence.database.triple_repository import TripleRepository
 
-    sync = BibleLocationTripleSyncService(TripleRepository())
+    sync = BibleLocationTripleSyncService(_triple_repository_for(get_database()))
     return BibleService(
         get_bible_repository(),
         novel_repository=get_novel_repository(),
@@ -612,18 +614,13 @@ def get_embedding_service():
 
     try:
         if _mode == "openai":
-            live_settings = get_backend_settings()
-            key = _api_key or live_settings.embedding.api_key or live_settings.llm.openai_api_key or ""
-            if not key:
-                logger.warning("embedding mode=openai 但未配置 API Key，向量检索已禁用")
-                return None
             if not (_model or "").strip():
                 logger.warning("embedding mode=openai 但未配置模型 ID（model / EMBEDDING_MODEL），向量检索已禁用")
                 return None
             from infrastructure.ai.openai_embedding_service import OpenAIEmbeddingService
             logger.info("使用 OpenAI 嵌入服务 (DB配置): base_url=%s, model=%s", _base_url, _model)
             return OpenAIEmbeddingService(
-                api_key=key,
+                api_key=_api_key,
                 base_url=_base_url or None,
                 model=_model,
             )
@@ -714,7 +711,6 @@ def get_context_builder() -> ContextBuilder:
     Returns:
         ContextBuilder 实例
     """
-    from infrastructure.persistence.database.triple_repository import TripleRepository
     from infrastructure.persistence.database.sqlite_causal_edge_repository import SqliteCausalEdgeRepository
     from infrastructure.persistence.database.sqlite_character_state_repository import SqliteCharacterStateRepository
     from infrastructure.persistence.database.sqlite_narrative_debt_repository import SqliteNarrativeDebtRepository
@@ -754,7 +750,7 @@ def get_context_builder() -> ContextBuilder:
         story_node_repository=get_story_node_repository(),
         bible_repository=get_bible_repository(),
         chapter_element_repository=get_chapter_element_repository(),
-        triple_repository=TripleRepository(),
+        triple_repository=_triple_repository_for(db),
         causal_edge_repository=causal_edge_repo,
         character_state_repository=character_state_repo,
         narrative_debt_repository=debt_repo,
@@ -820,13 +816,12 @@ def get_auto_bible_generator() -> AutoBibleGenerator:
     # 导入 WorldbuildingService 和 TripleRepository
     from application.world.services.worldbuilding_service import WorldbuildingService
     from infrastructure.persistence.database.worldbuilding_repository import WorldbuildingRepository
-    from infrastructure.persistence.database.triple_repository import TripleRepository
     from application.paths import get_db_path
 
     db_path = get_db_path()
     worldbuilding_repo = WorldbuildingRepository(db_path)
     worldbuilding_service = WorldbuildingService(worldbuilding_repo)
-    triple_repo = TripleRepository()
+    triple_repo = _triple_repository_for(get_database())
 
     return AutoBibleGenerator(
         llm_service=llm_service,
@@ -1340,8 +1335,6 @@ def get_unified_prop_context_builder():
 @lru_cache
 def get_cloud_connection_service():
     """云连接器服务（广场+社交代理；会话凭证仅存服务端本地文件）。"""
-    from pathlib import Path
-
     from application.cloud.connection_service import CloudConnectionService
     from infrastructure.cloud.session_store import CloudSessionStore
 

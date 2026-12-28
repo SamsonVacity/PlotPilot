@@ -263,6 +263,10 @@ class TimelineNoteData(BaseModel):
     description: str = Field(..., description="描述")
 
 
+class AuthorStyleRequest(BaseModel):
+    content: str = Field(min_length=1)
+
+
 class StyleNoteData(BaseModel):
     """风格笔记数据"""
     id: str = Field(..., description="笔记 ID")
@@ -337,7 +341,7 @@ async def generate_bible(
                 novel_id,
                 premise,
                 novel.target_chapters,
-                stage=stage
+                stage=stage, novel=novel,
             )
 
             # 构建 Bible 摘要供 Knowledge 生成使用
@@ -863,7 +867,7 @@ async def _sse_bible_generator(
             used_char_ids = set()
 
             async for item in bible_generator._stream_generate_characters(
-                premise, novel.target_chapters, existing_worldbuilding
+                premise, novel.target_chapters, existing_worldbuilding, novel=novel, novel_id=novel_id,
             ):
                 if item["type"] == "character":
                     char_data = item["content"]
@@ -946,27 +950,16 @@ async def _sse_bible_generator(
                         "index": idx,
                         "content": loc_data,
                     })
-                    # 即时落库
-                    prepared = bible_generator._prepare_locations_for_save(novel_id, [loc_data])
-                    for pd in prepared:
-                        try:
-                            bible_generator.bible_service.add_location(
-                                novel_id=novel_id,
-                                location_id=pd["location_id"],
-                                name=pd["name"],
-                                description=pd["description"],
-                                location_type=pd["location_type"],
-                                connections=pd.get("connections", []),
-                                parent_id=pd.get("parent_id"),
-                            )
-                            location_ids.append((pd["location_id"], pd))
-                        except Exception:
-                            pass
                 elif item["type"] == "chunk":
                     yield _sse_fmt("data", {
                         "type": "location_chunk",
                         "chunk": item["text"],
                     })
+
+            # Keep streaming previews, but resolve all parent IDs together.
+            for location in bible_generator._prepare_locations_for_save(novel_id, locs_payload):
+                bible_generator.bible_service.add_location(novel_id=novel_id, **location)
+                location_ids.append((location["location_id"], location))
 
             # 生成地点关系三元组
             if bible_generator.triple_repository and location_ids:
@@ -1241,6 +1234,14 @@ async def add_timeline_note(
         )
     except EntityNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.put("/novels/{novel_id}/bible/author-style")
+def update_author_style(novel_id: str, request: AuthorStyleRequest, service: BibleService = Depends(get_bible_service)):
+    if not request.content.strip():
+        raise HTTPException(status_code=422, detail="请填写文风公约")
+    service.set_author_style(novel_id, request.content)
+    return {"content": request.content.strip()}
 
 
 @router.post("/novels/{novel_id}/bible/style-notes", response_model=BibleDTO)

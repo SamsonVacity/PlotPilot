@@ -60,7 +60,7 @@ async def _reopen_completed_stage(host: Any, novel: Novel) -> str:
     if target <= 0:
         return ""
     try:
-        completed = host._count_completed_chapters(novel.novel_id)
+        completed = int(host._count_completed_chapters(novel.novel_id))
     except Exception:
         logger.debug("[%s] 读取已完成章数失败，跳过 completed 自愈", novel.novel_id, exc_info=True)
         return ""
@@ -92,6 +92,13 @@ async def _reopen_completed_stage(host: Any, novel: Novel) -> str:
 
 async def process_novel(host: Any, novel: Novel) -> None:
     """处理单个小说（全流程状态机路由）"""
+    from application.engine.services.shared_state_repository import daemon_novel_run
+
+    with daemon_novel_run(novel.novel_id.value, novel.autopilot_run_epoch):
+        await _process_novel(host, novel)
+
+
+async def _process_novel(host: Any, novel: Novel) -> None:
     try:
         try:
             from application.engine.services.autopilot_recovery_policy import AutopilotRecoveryPolicy
@@ -172,6 +179,10 @@ async def process_novel(host: Any, novel: Novel) -> None:
             logger.info("[%s] 开始审计", novel.novel_id)
             await run_chapter_audit(host, novel)
         elif novel.current_stage == NovelStage.PAUSED_FOR_REVIEW:
+            from application.engine.services.audit_snapshot import requires_style_review
+
+            if requires_style_review(getattr(novel, "generation_prefs", None), getattr(novel, "last_audit_issues", [])):
+                return
             if getattr(novel, "auto_approve_mode", False):
                 shared = _active_invocation_state(novel.novel_id.value)
                 active_status = str(shared.get("active_invocation_status") or "").strip().lower()
@@ -200,13 +211,19 @@ async def process_novel(host: Any, novel: Novel) -> None:
             return
         elif novel.current_stage == NovelStage.COMPLETED:
             # completed 不是终态：目标章数上调后必须能继续写（见 _reopen_completed_stage）
-            reopened_stage = await _reopen_completed_stage(host, novel)
-            if not reopened_stage:
-                logger.debug(
-                    "[%s] 全书已完成（目标 %s 章），本轮无需推进",
-                    novel.novel_id,
-                    getattr(novel, "target_chapters", "?"),
-                )
+            try:
+                target = int(getattr(novel, "target_chapters", 0) or 0)
+                completed = int(host._count_completed_chapters(novel.novel_id))
+                if target > 0 and completed < target:
+                    await _reopen_completed_stage(host, novel)
+                    return
+                if target > 0 and completed >= target:
+                    return
+            except Exception:
+                logger.debug("[%s] 无法按目标章数判定 completed 状态，改用叙事闭包守卫", novel.novel_id)
+            # 无法判定完成章数时，按上游叙事闭包守卫重新校验（legacy completed 自愈）
+            from engine.runtime.narrative_progress_guard import enforce_progress
+            await enforce_progress(host, novel, writing=True)
             return
 
         host._merge_autopilot_status_from_db(novel)

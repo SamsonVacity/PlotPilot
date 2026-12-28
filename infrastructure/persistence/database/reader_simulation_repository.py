@@ -2,7 +2,6 @@
 from __future__ import annotations
 from domain.shared.time_utils import utcnow_iso
 
-import json
 import logging
 import uuid
 from datetime import datetime

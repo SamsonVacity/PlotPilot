@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from domain.shared.base_entity import BaseEntity
 from domain.novel.value_objects.novel_id import NovelId
 from domain.novel.value_objects.chapter_content import ChapterContent
+from domain.novel.value_objects.tension_dimensions import TensionDimensions
 from domain.novel.value_objects.word_count import WordCount
 
 
@@ -31,11 +32,13 @@ class Chapter(BaseEntity):
         emotional_tension: float = 50.0,
         pacing_tension: float = 50.0,
         generation_hint: str = "",
+        manuscript_revision: str = "",
     ):
         super().__init__(id)
         self.novel_id = novel_id
         self.number = number
         self.title = title
+        self.manuscript_revision = manuscript_revision
         self._content_text = content  # 直接存储文本，允许空内容
         self.outline = outline  # 章节大纲
         self.status = status
@@ -73,7 +76,7 @@ class Chapter(BaseEntity):
         self.tension_score = score
         self.updated_at = datetime.now(timezone.utc)
 
-    def update_tension_dimensions(self, dimensions: "TensionDimensions") -> None:
+    def update_tension_dimensions(self, dimensions: TensionDimensions) -> None:
         """从 TensionDimensions 值对象更新全部张力字段。"""
         self.plot_tension = dimensions.plot_tension
         self.emotional_tension = dimensions.emotional_tension

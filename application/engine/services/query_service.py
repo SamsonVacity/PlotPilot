@@ -12,17 +12,16 @@
 """
 import json
 import logging
-import time
+from application.engine.services.audit_snapshot import audit_snapshot
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional
 
 from application.engine.services.shared_state_repository import (
     SharedStateRepository,
-    NovelState,
-    ChapterSummary,
     get_shared_state_repository,
 )
 from application.ai_invocation.autopilot.review_gate import (
+    persisted_narrative_review_reason,
     INVOCATION_FAILED_STATUSES,
     PENDING_INVOCATION_STATUSES,
     review_gate_from_status,
@@ -31,8 +30,11 @@ from application.ai_invocation.autopilot.review_gate import (
 
 logger = logging.getLogger(__name__)
 
+_WORKBENCH_CONTEXT_BACKFILL_ATTEMPTED_KEY = "_workbench_context_backfill_v2_attempted"
+
 # 守护进程经 _update_shared_state 写入、/status 需透出的运行时字段（不在 NovelState 模型内）
 _RUNTIME_STATUS_KEYS: tuple[str, ...] = (
+    "manual_sync_result",
     "writing_substep",
     "writing_substep_label",
     "total_beats",
@@ -65,6 +67,7 @@ _RUNTIME_STATUS_KEYS: tuple[str, ...] = (
     "has_active_invocation",
     "requires_ai_review",
     "autopilot_pause_reason",
+    "narrative_review_reason",
     "autopilot_pending_chapter_number",
     "autopilot_pending_chapter_plan",
     "autopilot_pending_macro_plan",
@@ -193,7 +196,7 @@ def _merge_runtime_fields_from_raw(
 ) -> Dict[str, Any]:
     """将共享内存原始 dict 中的 V9 运行时字段并入 /status 响应。"""
     if not raw:
-        return payload
+        return _augment_review_fields(payload) if stage_needs_human_review(payload.get("current_stage")) else payload
     for key in _RUNTIME_STATUS_KEYS:
         if key in raw:
             payload[key] = raw[key]
@@ -207,6 +210,8 @@ def _merge_runtime_fields_from_raw(
             pass
     if raw.get("last_chapter_audit") is not None:
         payload["last_chapter_audit"] = raw.get("last_chapter_audit")
+    elif audit := audit_snapshot(raw):
+        payload["last_chapter_audit"] = audit
     return _augment_review_fields(payload)
 
 
@@ -240,6 +245,9 @@ class NovelStatusResponse:
     daemon_alive: bool
     daemon_heartbeat_at: Optional[float]
     _from_shared_memory: bool = True
+    narrative_review_reason: str = ""
+    autopilot_run_epoch: int = 0
+    macro_structure_ready: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -270,6 +278,10 @@ class NovelStatusResponse:
             "daemon_alive": self.daemon_alive,
             "daemon_heartbeat_at": self.daemon_heartbeat_at,
             "_from_shared_memory": self._from_shared_memory,
+            "narrative_review_reason": self.narrative_review_reason,
+            "autopilot_run_epoch": self.autopilot_run_epoch,
+            "macro_structure_ready": self.macro_structure_ready,
+            "autopilot_pause_reason": self.narrative_review_reason,
         }
 
 
@@ -325,6 +337,23 @@ class QueryService:
         """
         # 先尝试获取 NovelState 对象
         state = self._shared.get_novel_state(novel_id)
+        if state and state.current_stage == "completed" and state.autopilot_status == "stopped":
+            # Edits can invalidate a sealed ending while the daemon is idle.
+            from infrastructure.persistence.database.connection import get_database
+
+            changed = get_database().fetch_one(
+                """SELECT current_stage, autopilot_status, autopilot_run_epoch, last_audit_issues
+                   FROM novels WHERE id = ? AND autopilot_run_epoch > ?""",
+                (novel_id, state.autopilot_run_epoch),
+            )
+            if changed:
+                reason = persisted_narrative_review_reason(changed)
+                self._shared.merge_raw_state(
+                    novel_id, current_stage=changed["current_stage"], autopilot_status=changed["autopilot_status"],
+                    autopilot_run_epoch=changed["autopilot_run_epoch"], narrative_review_reason=reason,
+                    autopilot_pause_reason=reason,
+                )
+                state = self._shared.get_novel_state(novel_id)
         if state is None:
             # 尝试获取原始数据（兼容旧格式）
             raw_data = self._shared.get_raw_state(novel_id)
@@ -363,6 +392,7 @@ class QueryService:
             novel_id=state.novel_id,
             title=state.title,
             autopilot_status=state.autopilot_status,
+            autopilot_run_epoch=state.autopilot_run_epoch,
             current_stage=state.current_stage,
             current_act=state.current_act,
             current_chapter_in_act=state.current_chapter_in_act,
@@ -418,6 +448,7 @@ class QueryService:
             novel_id=novel_id,
             title=raw_data.get("title", ""),
             autopilot_status=raw_data.get("autopilot_status", "stopped"),
+            autopilot_run_epoch=raw_data.get("autopilot_run_epoch", 0),
             current_stage=raw_data.get("current_stage", "writing"),
             current_act=current_act,
             current_chapter_in_act=current_chapter_in_act,
@@ -458,10 +489,15 @@ class QueryService:
             db = get_database(db_path)
 
             novel_row = db.fetch_one(
-                """SELECT id, title, autopilot_status, current_stage,
+                """SELECT id, title, autopilot_status, autopilot_run_epoch, current_stage,
                           current_act, current_chapter_in_act, current_beat_index,
                           current_auto_chapters, target_chapters, target_words_per_chapter,
-                          consecutive_error_count, last_chapter_tension, auto_approve_mode
+                          consecutive_error_count, last_chapter_tension, auto_approve_mode, last_audit_issues,
+                          last_audit_chapter_number, last_audit_at, last_audit_similarity, last_audit_drift_alert,
+                          last_audit_narrative_ok, last_audit_vector_stored, last_audit_foreshadow_stored,
+                          last_audit_triples_extracted,
+                          EXISTS (SELECT 1 FROM story_nodes
+                                  WHERE novel_id = novels.id AND lower(node_type) = 'volume') AS macro_ready
                    FROM novels WHERE id = ?""",
                 (novel_id,),
             )
@@ -521,6 +557,9 @@ class QueryService:
                 novel_id=novel_id,
                 title=novel_row['title'] or "",
                 autopilot_status=novel_row['autopilot_status'] or "stopped",
+                autopilot_run_epoch=novel_row.get("autopilot_run_epoch") or 0,
+                narrative_review_reason=persisted_narrative_review_reason(novel_row),
+                macro_structure_ready=bool(novel_row["macro_ready"]),
                 current_stage=novel_row['current_stage'] or "writing",
                 current_act=novel_row['current_act'],
                 current_chapter_in_act=novel_row['current_chapter_in_act'],
@@ -543,7 +582,7 @@ class QueryService:
                     in ("paused_for_review", "reviewing")
                 ),
                 auto_approve_mode=bool(novel_row['auto_approve_mode']),
-                last_chapter_audit=None,
+                last_chapter_audit=audit_snapshot(novel_row),
                 audit_progress=None,
                 daemon_alive=self._shared.is_daemon_alive(),
                 daemon_heartbeat_at=self._shared.get_daemon_heartbeat(),
@@ -565,100 +604,69 @@ class QueryService:
     # ==================== 工作台上下文 ====================
 
     def get_workbench_context(self, novel_id: str) -> WorkbenchContextResponse:
-        """获取工作台上下文（用于 /workbench-context 端点）
+        return self._workbench_context(novel_id, force_db=False)
 
-        优先从共享内存读取，如果共享内存没有数据，降级到数据库查询。
-        """
+    def _fallback_workbench_from_db(self, novel_id: str) -> WorkbenchContextResponse:
+        return self._workbench_context(novel_id, force_db=True)
+
+    def _workbench_context(self, novel_id: str, *, force_db: bool) -> WorkbenchContextResponse:
         from datetime import datetime, timezone
+        from application.engine.services.state_bootstrap import StateBootstrap
 
-        # 从共享内存获取所有数据
-        chronicles = self._shared.get_chronicles(novel_id)
-        storylines = self._shared.get_storylines(novel_id)
-        plot_arc = self._shared.get_plot_arc(novel_id)
-        knowledge = self._shared.get_knowledge(novel_id)
-        foreshadows = self._shared.get_foreshadows(novel_id)
-        chapters = self._shared.get_chapters(novel_id)
+        shared = self._shared
+        state = shared.get_raw_state(novel_id) or {}
+        hydrate = force_db or not state.get(_WORKBENCH_CONTEXT_BACKFILL_ATTEMPTED_KEY)
+        bootstrap = StateBootstrap(shared)
+        errors = []
+        def load(panel, default):
+            try:
+                return getattr(bootstrap, "_load_" + panel)(novel_id)
+            except Exception:
+                logger.warning("工作台 %s 加载失败 %s", panel, novel_id, exc_info=True)
+                errors.append(panel)
+                return default
 
-        # 如果共享内存中没有数据，降级到数据库查询
-        if not storylines and not chapters:
-            logger.debug(f"共享内存中没有小说 {novel_id} 的工作台数据，从数据库加载")
-            return self._fallback_workbench_from_db(novel_id)
+        def panel(name, default=None):
+            current = getattr(shared, "get_" + name)(novel_id)
+            if force_db or (hydrate and not current):
+                return load(name, current or default)
+            return current
 
-        # 计算最大章节号
-        max_ch = max((c.number for c in chapters), default=1)
+        chapters = panel("chapters", [])
+        storylines = panel("storylines", [])
+        foreshadows = panel("foreshadows", [])
+        plot_arc = panel("plot_arc")
+        knowledge = panel("knowledge")
+        triples = panel("triples", [])
+        chronicles = shared.get_chronicles(novel_id)
+        if force_db or (hydrate and not chronicles):
+            load("bible", None)
+            load("snapshots", [])
+            chronicles = load("chronicles", chronicles)
+        if hydrate and not errors:
+            shared.merge_raw_state(novel_id, **{_WORKBENCH_CONTEXT_BACKFILL_ATTEMPTED_KEY: True})
 
+        by_source = {}
+        for triple in triples:
+            source = triple.get("source_type", "unknown")
+            by_source[source] = by_source.get(source, 0) + 1
+        note = "剧情节点来自数据库" if hydrate else "剧情节点来自共享内存"
+        if errors:
+            note = "部分资料暂时无法加载（" + "、".join(errors) + "），请重试"
         return WorkbenchContextResponse(
             novel_id=novel_id,
             generated_at=datetime.now(timezone.utc).isoformat(),
-            chronicles={
-                "rows": chronicles,
-                "max_chapter_in_book": max_ch,
-                "note": "剧情节点来自共享内存",
-            },
+            chronicles={"rows": chronicles, "max_chapter_in_book": max((c.number for c in chapters), default=1), "note": note},
             storylines=storylines,
             plot_arc=plot_arc,
             knowledge=knowledge,
             foreshadow_ledger=foreshadows,
-            knowledge_graph={"total_triples": 0, "by_source": {}},  # 需要单独处理
-            macro={"narrative_event_count": 0},  # 需要单独处理
-            sandbox={"bible_character_count": 0},  # 需要单独处理
+            knowledge_graph={"total_triples": len(triples), "by_source": by_source},
+            macro={"narrative_event_count": 0},
+            sandbox={"bible_character_count": 0},
             chapters_digest=[c.to_dict() for c in chapters],
-            _from_shared_memory=True,
+            _from_shared_memory=not hydrate,
         )
-
-    def _fallback_workbench_from_db(self, novel_id: str) -> WorkbenchContextResponse:
-        """降级：从数据库加载工作台上下文"""
-        from datetime import datetime, timezone
-        from application.engine.services.state_bootstrap import StateBootstrap
-
-        try:
-            bootstrap = StateBootstrap()
-
-            # 加载数据
-            storylines_data = bootstrap._load_storylines(novel_id)
-            chapters_data = bootstrap._load_chapters(novel_id)
-            foreshadows_data = bootstrap._load_foreshadows(novel_id)
-            plot_arc_data = bootstrap._load_plot_arc(novel_id)
-            knowledge_data = bootstrap._load_knowledge(novel_id)
-            chronicles_data = bootstrap._load_chronicles(novel_id)
-
-            max_ch = max((c.number for c in chapters_data), default=1) if chapters_data else 1
-
-            return WorkbenchContextResponse(
-                novel_id=novel_id,
-                generated_at=datetime.now(timezone.utc).isoformat(),
-                chronicles={
-                    "rows": chronicles_data,
-                    "max_chapter_in_book": max_ch,
-                    "note": "剧情节点来自数据库",
-                },
-                storylines=storylines_data,
-                plot_arc=plot_arc_data,
-                knowledge=knowledge_data,
-                foreshadow_ledger=foreshadows_data,
-                knowledge_graph={"total_triples": 0, "by_source": {}},
-                macro={"narrative_event_count": 0},
-                sandbox={"bible_character_count": 0},
-                chapters_digest=[c.to_dict() for c in chapters_data],
-                _from_shared_memory=False,
-            )
-        except Exception as e:
-            logger.error(f"从数据库加载工作台上下文失败: {novel_id}, {e}")
-            # 返回空数据
-            return WorkbenchContextResponse(
-                novel_id=novel_id,
-                generated_at=datetime.now(timezone.utc).isoformat(),
-                chronicles={"rows": [], "max_chapter_in_book": 1, "note": "加载失败"},
-                storylines=[],
-                plot_arc=None,
-                knowledge=None,
-                foreshadow_ledger=[],
-                knowledge_graph={"total_triples": 0, "by_source": {}},
-                macro={"narrative_event_count": 0},
-                sandbox={"bible_character_count": 0},
-                chapters_digest=[],
-                _from_shared_memory=False,
-            )
 
     # ==================== 章节列表 ====================
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 from domain.shared.time_utils import utcnow_iso, utcnow_naive
 
 import logging
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 

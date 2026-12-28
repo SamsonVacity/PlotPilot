@@ -188,8 +188,12 @@ class BibleService:
             active_wounds=list(active_wounds or []),
         )
         bible.add_character(character)
-        self.bible_repository.save(bible)
-        self._sync_to_unified_characters(novel_id, bible)
+        append = getattr(self.bible_repository, "append_character", None)
+        if append is not None:
+            append(bible, character)
+        else:
+            self.bible_repository.save(bible)
+            self._sync_to_unified_characters(novel_id, bible)
 
         return BibleDTO.from_domain(bible)
 
@@ -483,6 +487,10 @@ class BibleService:
         self.bible_repository.save(bible)
 
         return BibleDTO.from_domain(bible)
+
+    def set_author_style(self, novel_id: str, content: str) -> None:
+        self.ensure_bible_for_novel(novel_id)
+        self.bible_repository.set_author_style(NovelId(novel_id), content.strip())
 
     def add_style_note(
         self,
@@ -793,13 +801,11 @@ class BibleService:
         """
         if self._unified_char_repo is None:
             return
-        import json
         import logging
         logger = logging.getLogger(__name__)
         try:
             from domain.character.entities.character import Character as UnifiedCharacter
             from domain.character.value_objects.character_id import CharacterId as UCId
-            from domain.shared.time_utils import utcnow_iso
 
             for char in bible.characters:
                 char_id = char.character_id.value

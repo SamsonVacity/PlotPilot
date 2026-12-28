@@ -21,11 +21,10 @@
 """
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, HTTPException, status
+from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from domain.shared.time_utils import to_utc_iso
 
@@ -1208,7 +1207,6 @@ async def validate_character_behavior(novel_id: str, character_name: str, body: 
                 break
 
         desc = (target.get("description", "") or "") if target else ""
-        mental = (target.get("mental_state", "") or "") if target else ""
         taboo_str = _extract_taboo(desc)
 
         mask = CharacterMask(

@@ -1,6 +1,6 @@
 <template>
   <div class="workbench" :class="{ focused }">
-    <StatsTopBar :slug="slug" :book-title="bookTitle" :focus="focused" @focus="focused = !focused" @open-settings="appSettingsShell.open()" />
+    <StatsTopBar :slug="slug" :chapter-number="currentChapter?.number" :book-title="bookTitle" :focus="focused" @focus="focused = !focused" @open-settings="appSettingsShell.open()" />
 
     <n-spin :show="pageLoading" class="workbench-spin" description="加载工作台…">
       <div class="workbench-inner">
@@ -47,7 +47,7 @@
                     :chapter-loading="chapterLoading"
                     :generation-prefs="generationPrefs"
                     @chapter-updated="handleChapterUpdated"
-                    @select-chapter="handleChapterSelect"
+                    @select-chapter="goToChapter"
                   />
                 </template>
 
@@ -90,7 +90,8 @@ import { provideWorkbenchResources } from '@/composables/useWorkbenchResources'
 import { PanelRight } from '@/components/icons'
 import { lastManuscript, rememberManuscript } from '@/domain/readingPosition'
 import { useMediaQuery } from '@vueuse/core'
-import { onMounted, onUnmounted, computed, ref, watch, defineAsyncComponent, type ComponentPublicInstance } from 'vue'
+import { chapterPreview } from '@/components/workbench/promptPlaza/chapterPreview'
+import { provide, onMounted, onUnmounted, computed, ref, watch, defineAsyncComponent, type ComponentPublicInstance } from 'vue'
 import { useRoute } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { useDebouncedTask } from '../composables/useDebouncedTask'
@@ -138,7 +139,7 @@ const writingChapterNumber = computed(() => workAreaRef.value?.streamingChapterN
 const writingPipelineStep = computed(() => workAreaRef.value?.writingPipelineStep?.value ?? null)
 
 async function onSidebarChapterSelect(chapterId: number, title = '') {
-  await handleChapterSelect(chapterId, title)
+  await goToChapter(chapterId, title)
   workAreaRef.value?.ensureAssistedMode?.()
 }
 
@@ -207,23 +208,25 @@ const {
   generationPrefs,
   rightPanel,
   pageLoading,
-  bookMeta,
-  currentJobId,
   currentChapterId,
   chapterContent,
   chapterLoading,
-  setRightPanel,
   loadDesk,
   reloadDeskForSlugChange,
   goHome,
   goToChapter,
-  handleChapterSelect,
 } = useWorkbench({ slug })
 
 const currentChapter = computed(() => {
   if (!currentChapterId.value) return null
   return chapters.value.find(ch => ch.id === currentChapterId.value) || null
 })
+
+provide(chapterPreview, computed(() => {
+  const chapter = currentChapter.value
+  if (!chapter || chapterLoading.value) return null
+  return { title: chapter.title, number: chapter.number, book: bookTitle.value, content: chapterContent.value }
+}))
 
 function onSettingsPanelChange(panel: string) {
   rightPanel.value = panel

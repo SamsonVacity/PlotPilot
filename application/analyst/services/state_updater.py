@@ -1,5 +1,6 @@
 from domain.shared.time_utils import utcnow_iso
 import re
+import unicodedata
 import uuid
 import logging
 from typing import Optional, List, Dict, Any
@@ -95,6 +96,11 @@ def _parse_importance(value: Any) -> "ImportanceLevel":
     return ImportanceLevel.MEDIUM
 
 
+def _storyline_key(name: str) -> str:
+    normalized = unicodedata.normalize("NFKC", name or "").casefold()
+    return "".join(ch for ch in normalized if ch.isalnum())
+
+
 class StateUpdater:
     """状态更新应用服务
 
@@ -180,6 +186,27 @@ class StateUpdater:
                     novel_id=novel_id_obj
                 )
 
+            # 解决伏笔
+            for resolved_data in chapter_state.foreshadowing_resolved:
+                fid = self._resolve_foreshadowing_id(foreshadowing_registry, resolved_data)
+                resolved_ch = _safe_chapter_int(
+                    resolved_data.get("chapter"), chapter_number
+                )
+                if not fid:
+                    logger.warning("Skipping foreshadowing resolution with no identifiable reference: %s", resolved_data)
+                    continue
+                try:
+                    foreshadowing_registry.mark_resolved(
+                        foreshadowing_id=fid,
+                        resolved_in_chapter=resolved_ch
+                    )
+                    logger.debug(f"Resolved foreshadowing: {fid}")
+                except Exception as e:
+                    logger.warning(f"Failed to resolve foreshadowing {fid}: {e}")
+
+            if chapter_number % 10 == 0:
+                foreshadowing_registry.apply_ttl_downgrade(chapter_number, ttl_chapters=30)
+
             # ★ Phase 1: 添加新伏笔 — 使用 LLM 提取的 importance + 自动推算 suggested_resolve_chapter
             for foreshadow_data in chapter_state.foreshadowing_planted:
                 # 解析 importance（LLM 可能返回字符串或数字）
@@ -210,29 +237,12 @@ class StateUpdater:
                     status=ForeshadowingStatus.PLANTED,
                     suggested_resolve_chapter=suggested_resolve,
                 )
-                foreshadowing_registry.register(foreshadowing)
+                if not foreshadowing_registry.plant_extracted(foreshadowing):
+                    continue
                 logger.debug(
                     f"Planted foreshadowing: {foreshadow_data.get('description', '')[:50]} "
                     f"(importance={importance.name}, resolve_by_ch={suggested_resolve})"
                 )
-
-            # 解决伏笔
-            for resolved_data in chapter_state.foreshadowing_resolved:
-                fid = self._resolve_foreshadowing_id(foreshadowing_registry, resolved_data)
-                resolved_ch = _safe_chapter_int(
-                    resolved_data.get("chapter"), chapter_number
-                )
-                if not fid:
-                    logger.warning("Skipping foreshadowing resolution with no identifiable reference: %s", resolved_data)
-                    continue
-                try:
-                    foreshadowing_registry.mark_resolved(
-                        foreshadowing_id=fid,
-                        resolved_in_chapter=resolved_ch
-                    )
-                    logger.debug(f"Resolved foreshadowing: {fid}")
-                except Exception as e:
-                    logger.warning(f"Failed to resolve foreshadowing {fid}: {e}")
 
             self.foreshadowing_repository.save(foreshadowing_registry)
             logger.info(f"ForeshadowingRegistry updated for novel {novel_id}")
@@ -275,37 +285,35 @@ class StateUpdater:
                 f"new={len(chapter_state.new_storylines)}"
             )
 
-            # 推进已有故事线
-            for advanced_data in chapter_state.advanced_storylines:
-                storyline_id = advanced_data.get("storyline_id")
-                storyline_name = advanced_data.get("storyline_name")
-                progress_summary = advanced_data.get("progress_summary", "")
+            # One scoped snapshot for this chapter. Never interpret a foreign ID as permission to edit.
+            lines = self.storyline_repository.get_by_novel_id(novel_id_obj)
+            by_id = {str(line.id): line for line in lines}
+            by_name = {}
+            for line in lines:
+                key = _storyline_key(line.name)
+                if key:
+                    by_name.setdefault(key, []).append(line)
 
-                if storyline_id:
-                    # 通过 ID 查找
-                    storyline = self.storyline_repository.get_by_id(storyline_id)
-                    if storyline:
-                        storyline.update_progress(chapter_number, progress_summary)
-                        self.storyline_repository.save(storyline)
-                        logger.debug(f"Updated storyline {storyline_id}: {progress_summary[:50]}")
-                    else:
-                        logger.warning(f"Storyline {storyline_id} not found")
-                elif storyline_name:
-                    # 通过名称查找（需要遍历）
-                    storylines = self.storyline_repository.get_by_novel_id(novel_id_obj)
-                    found = False
-                    for sl in storylines:
-                        if sl.name == storyline_name:
-                            sl.update_progress(chapter_number, progress_summary)
-                            self.storyline_repository.save(sl)
-                            logger.debug(f"Updated storyline '{storyline_name}': {progress_summary[:50]}")
-                            found = True
-                            break
-                    if not found:
-                        logger.warning(f"Storyline '{storyline_name}' not found")
+            for advanced_data in chapter_state.advanced_storylines:
+                reference = str(advanced_data.get("storyline_id") or "").strip()
+                storyline = by_id.get(reference)
+                if storyline is None:
+                    # Some extractors put the human-readable name into storyline_id.
+                    key = _storyline_key(advanced_data.get("storyline_name") or reference)
+                    candidates = by_name.get(key, [])
+                    if len(candidates) != 1:
+                        logger.warning("故事线未唯一匹配 novel=%s chapter=%s matches=%d",
+                                       novel_id, chapter_number, len(candidates))
+                        continue
+                    storyline = candidates[0]
+                storyline.update_progress(chapter_number, advanced_data.get("progress_summary", ""))
+                self.storyline_repository.save(storyline)
 
             # 创建新故事线
             for new_data in chapter_state.new_storylines:
+                key = _storyline_key(new_data.get("name"))
+                if not key or key in by_name:
+                    continue
                 storyline_type_str = new_data.get("type", "sub")
                 # 根据类型字符串映射到枚举值
                 if storyline_type_str == "main":
@@ -327,6 +335,7 @@ class StateUpdater:
                     progress_summary=f"在第{chapter_number}章引入"
                 )
                 self.storyline_repository.save(new_storyline)
+                by_name[key] = [new_storyline]
                 logger.debug(f"Created new storyline: {new_data.get('name', '')}")
 
             logger.info(f"Storylines updated for novel {novel_id}")
@@ -467,7 +476,6 @@ class StateUpdater:
         """
         try:
             # 获取 chapter_id（需要查询 story_nodes 表）
-            from domain.novel.value_objects.chapter_id import ChapterId
 
             # 简化实现：直接使用数据库连接查询
             # 实际项目中应该通过 chapter_repository 获取
