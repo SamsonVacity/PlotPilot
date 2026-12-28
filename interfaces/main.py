@@ -57,17 +57,15 @@ from interfaces.daemon_manager import AutopilotDaemonManager
 from interfaces.runtime import BackendLifecycle, get_backend_lifecycle_settings
 from interfaces.runtime_state import (
     _get_shared_state,
-    get_shared_novel_state,
+    get_shared_novel_state as get_shared_novel_state,
     shutdown_shared_state,
-    update_shared_novel_state,
+    update_shared_novel_state as update_shared_novel_state,
 )
 
 APP_RELEASE_VERSION = settings.release_version
 BACKEND_BUILD_ID = settings.build_id
 STARTUP_TIME = time.time()
 
-log_level = parse_log_level(settings.log_level)
-log_file = settings.log_file
 log_startup_banner(
     logger,
     title="PlotPilot service is starting",
@@ -167,6 +165,31 @@ def _is_reserved_spa_path(full_path: str) -> bool:
             return True
     return False
 
+_FRONTEND_DIRECTORIES = ("assets", "fonts", "images")
+_FRONTEND_FILES = ("boot-theme.js", "favicon.svg", "favicon.png", "icons.svg", "architecture.html")
+
+
+def _register_frontend_resources(created: FastAPI, directory: Path) -> None:
+    """Serve the public build resources without exposing arbitrary files in dist."""
+    for name in _FRONTEND_DIRECTORIES:
+        folder = directory / name
+        if folder.is_dir():
+            created.mount(f"/{name}", StaticFiles(directory=folder), name=f"frontend-{name}")
+
+    def serve(path: Path):
+        async def resource():
+            return FileResponse(path)
+
+        return resource
+
+    for name in _FRONTEND_FILES:
+        file = directory / name
+        if file.is_file():
+            created.add_api_route(
+                f"/{name}", serve(file), methods=["GET", "HEAD"], include_in_schema=False,
+                name=f"frontend-{name}",
+            )
+
 
 def _register_spa_fallback(created: FastAPI) -> None:
     from starlette.routing import Match
@@ -226,7 +249,14 @@ def _register_spa_fallback(created: FastAPI) -> None:
             return _redirect_response(request, redirect_target)
         if _is_reserved_spa_path(full_path):
             return JSONResponse({"error": "Not Found"}, status_code=404)
-        index_html = globals().get("_INDEX_HTML", _FRONTEND_DIR / "index.html")
+        # 上游新增的公开前端资源（fonts/images/boot-theme.js 等）缺失时不能落到 index.html
+        if full_path in _FRONTEND_FILES or full_path.partition("/")[0] in _FRONTEND_DIRECTORIES:
+            raise HTTPException(status_code=404, detail="Resource not found")
+        backend_settings = getattr(created.state, "backend_settings", None)
+        if backend_settings is not None:
+            index_html = backend_settings.frontend_dir / "index.html"
+        else:
+            index_html = globals().get("_INDEX_HTML", _FRONTEND_DIR / "index.html")
         return FileResponse(str(index_html), media_type="text/html")
 
     @created.api_route(
@@ -268,21 +298,7 @@ def create_app(app_settings: BackendSettings | None = None) -> FastAPI:
     )
     created.state.backend_settings = app_settings
 
-    frontend_dir = app_settings.frontend_dir
-    frontend_assets_dir = frontend_dir / "assets"
-    favicon = frontend_dir / "favicon.svg"
-    if frontend_assets_dir.exists():
-        created.mount(
-            "/assets",
-            StaticFiles(directory=str(frontend_assets_dir)),
-            name="frontend-assets",
-        )
-    if favicon.exists():
-        created.get(
-            "/favicon.svg",
-            include_in_schema=False,
-            response_class=FileResponse,
-        )(lambda: FileResponse(str(favicon), media_type="image/svg+xml"))
+    _register_frontend_resources(created, app_settings.frontend_dir)
 
     created.add_middleware(
         CORSMiddleware,

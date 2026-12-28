@@ -9,12 +9,10 @@ from application.core.services.chapter_service import ChapterService
 from application.core.services.novel_service import NovelService
 from application.core.dtos.chapter_dto import ChapterDTO
 from application.core.dtos.novel_dto import NovelDTO
-from application.audit.dtos.chapter_review_dto import ChapterReviewDTO
 from application.audit.services.chapter_ai_review_service import (
     ChapterAIReviewContractError,
     ChapterAIReviewService,
 )
-from application.core.dtos.chapter_structure_dto import ChapterStructureDTO
 from application.engine.services.chapter_aftermath_pipeline import ChapterAftermathPipeline
 from application.manuscript.reindex_job import reindex_chapter_entity_mentions
 from interfaces.api.v1.engine.checkpoint_routes import GuardrailCheckResponse
@@ -22,7 +20,6 @@ from interfaces.api.dependencies import (
     get_chapter_service,
     get_novel_service,
     get_chapter_aftermath_pipeline,
-    get_chapter_repository,
     get_knowledge_service,
     get_chapter_ai_review_service,
 )
@@ -48,12 +45,32 @@ async def _run_chapter_aftermath(
     chapter_micro_beats: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """与托管/守护进程同源的章后管线（叙事/向量、文风、KG；三元组与伏笔单次 LLM）。"""
-    await pipeline.run_after_chapter_saved(
-        novel_id,
-        chapter_number,
-        content,
-        chapter_micro_beats=chapter_micro_beats,
-    )
+    from uuid import uuid4
+    from application.engine.services.audit_snapshot import chapter_warnings
+    from application.engine.services.shared_state_repository import get_shared_state_repository
+
+    shared = get_shared_state_repository()
+    ticket = uuid4().hex
+    try:
+        shared.merge_raw_state(novel_id, manual_sync_ticket=ticket, manual_sync_result=None)
+    except Exception:
+        logger.warning("无法登记章后任务 novel=%s chapter=%s", novel_id, chapter_number)
+    try:
+        result = await pipeline.run_after_chapter_saved(
+            novel_id, chapter_number, content, chapter_micro_beats=chapter_micro_beats,
+        )
+    except Exception:
+        logger.exception("手动保存后的同步失败 novel=%s chapter=%s", novel_id, chapter_number)
+        result = {"narrative_sync_ok": False}
+    try:
+        # An older background task must not replace feedback for a more recent save.
+        current = shared.get_raw_state(novel_id) or {}
+        if current.get("manual_sync_ticket") == ticket:
+            shared.merge_raw_state(novel_id, manual_sync_result={
+                "chapter_number": chapter_number, "issues": chapter_warnings([], result or {}, None),
+            })
+    except Exception:
+        logger.warning("章后状态更新失败 novel=%s chapter=%s", novel_id, chapter_number)
 
 
 router = APIRouter(tags=["chapters"])
@@ -179,6 +196,20 @@ async def create_chapter(
         )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.get("/{novel_id}/chapters/{chapter_number}/evidence-source")
+def get_chapter_evidence_source(novel_id: str, chapter_number: int = Path(..., gt=0)):
+    """Read a single saved manuscript and its evidence revision from one SQLite row."""
+    from infrastructure.persistence.database.connection import get_database
+
+    row = get_database().fetch_one(
+        """SELECT number, title, content, status, manuscript_revision FROM chapters
+           WHERE novel_id = ? AND number = ?""", (novel_id, chapter_number),
+    )
+    if row is None:
+        raise HTTPException(404, "未找到被引用的正文")
+    return row
 
 
 @router.get("/{novel_id}/chapters/{chapter_number}", response_model=ChapterDTO)

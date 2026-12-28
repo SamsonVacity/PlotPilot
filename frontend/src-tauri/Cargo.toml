@@ -1,6 +1,6 @@
 [package]
 name = "plotpilot"
-version = "4.9.1"
+version = "4.10.0"
 description = "PlotPilot（墨枢）· AI 小说创作平台"
 authors = ["PlotPilot Team"]
 edition = "2021"
@@ -17,14 +17,13 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
+# tauri::generate_context! 会直接引用 serde_json。
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["time"] }
 log = "0.4"
 env_logger = "0.11"
 which = "7"
-dirs = "6"
 ureq = "3"
-webbrowser = "1"
 zip = "2.1"
 
 [target.'cfg(windows)'.dependencies]
@@ -35,7 +34,7 @@ tauri-build = { version = "2", features = [] }
 
 [profile.release]
 panic = "abort"
-codegen-units = 1
-lto = true
+codegen-units = 8
+lto = "thin"
 opt-level = "s"
 strip = true

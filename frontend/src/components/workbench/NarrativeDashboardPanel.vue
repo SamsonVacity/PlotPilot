@@ -31,6 +31,7 @@
 
     <!-- ── Body ───────────────────────────────────────────── -->
     <div class="pp-panel-content ndp-body">
+      <NarrativeEvidencePanel :slug="slug" />
       <n-spin :show="loading" size="small" style="min-height: 100px">
 
         <!-- ① 叙事时刻 ─────────────────────────────────────── -->
@@ -255,6 +256,8 @@ import {
 } from '@/components/icons'
 import { useWorkbenchResources } from '@/composables/useWorkbenchResources'
 import type { ForeshadowEntry } from '@/api/foreshadow'
+import { storyProgressPercent } from '@/domain/storyProgress'
+import NarrativeEvidencePanel from './NarrativeEvidencePanel.vue'
 import { characterPsycheApi, type CharacterPsycheDTO } from '@/api/engineCore'
 import { bibleApi, type CharacterDTO } from '@/api/bible'
 import type { StorylineDTO } from '@/api/workflow'
@@ -308,7 +311,7 @@ const currentPhase = computed(() => normalizeStoryPhase(phase.value))
 
 const progressPct = computed(() => {
   const p = storyEvolution.value?.life_cycle?.progress ?? 0
-  return Math.round(p)
+  return storyProgressPercent(p)
 })
 
 const maxChapter = computed(() => storyEvolution.value?.chronotope?.max_chapter_in_book ?? 0)
@@ -475,9 +478,11 @@ onMounted(() => { void load() })
 }
 
 .ndp-body {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
+  /* Keep evidence at its content height and let the panel own vertical scrolling. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  gap: 8px;
 }
 
 /* ── ① 叙事时刻 ─────────────────────────────────────────────────── */

@@ -26,7 +26,7 @@
       <!-- DAG + Detail 拆分 -->
       <div v-else class="wl-body">
         <!-- SVG graph -->
-        <div class="wl-graph-wrap" ref="graphWrap">
+        <div class="wl-graph-wrap">
           <svg
             v-if="layout.viewBox.h > 0"
             class="wl-svg"
@@ -298,7 +298,7 @@
 import { parseServerDate } from '@/utils/time'
 import { ref, computed, watch } from 'vue'
 import { useMessage, useDialog } from 'naive-ui'
-import { worldlineApi, type CheckpointNode, type WorldlineGraph, type BranchInfo } from '@/api/worldline'
+import { worldlineApi, type CheckpointNode, type WorldlineGraph } from '@/api/worldline'
 import { confluenceApi, type ConfluencePointDTO } from '@/api/confluence'
 import { workflowApi, type StorylineDTO } from '@/api/workflow'
 import { getConfluenceLabel } from '@/domain/storyline'
@@ -345,12 +345,10 @@ async function loadConfluencePoints() {
     confluencePoints.value = []
   }
 }
-const graphWrap = ref<HTMLElement | null>(null)
 
 const graphData = ref<WorldlineGraph>({ nodes: [], edges: [], branches: [], head_id: null })
 
 const nodes = computed(() => graphData.value.nodes)
-const headId = computed(() => graphData.value.head_id)
 
 const selectedNode = computed(() => nodes.value.find(n => n.id === selectedId.value) ?? null)
 

@@ -11,10 +11,12 @@
 - 支持增量加载（只加载活跃小说）
 """
 import logging
+from application.engine.services.audit_snapshot import audit_snapshot
 import time
 from typing import Any, Dict, List, Optional
 
 from application.core.async_bridge import run_coroutine_sync
+from application.ai_invocation.autopilot.review_gate import persisted_narrative_review_reason
 from application.engine.services.shared_state_repository import (
     SharedStateRepository,
     ChapterSummary,
@@ -84,6 +86,12 @@ class StateBootstrap:
                     # 加载 Bible
                     self._load_bible(novel_id)
 
+                    # 加载叙事知识（premise lock / 章后摘要 / facts）
+                    try:
+                        self._load_knowledge(novel_id)
+                    except Exception:
+                        logger.warning("知识加载失败，保留其余工作台数据 %s", novel_id, exc_info=True)
+
                     # 加载三元组
                     self._load_triples(novel_id)
 
@@ -135,6 +143,24 @@ class StateBootstrap:
             # 加载剧情弧光
             self._load_plot_arc(novel_id)
 
+            # 加载 Bible
+            self._load_bible(novel_id)
+
+            # 加载叙事知识
+            try:
+                self._load_knowledge(novel_id)
+            except Exception:
+                logger.warning("知识加载失败，保留其余工作台数据 %s", novel_id, exc_info=True)
+
+            # 加载三元组
+            self._load_triples(novel_id)
+
+            # 加载快照
+            self._load_snapshots(novel_id)
+
+            # 加载编年史
+            self._load_chronicles(novel_id)
+
             return True
 
         except Exception as e:
@@ -149,10 +175,13 @@ class StateBootstrap:
             db = get_database()
             # needs_review 是计算字段：paused_for_review 或兼容值 reviewing
             rows = db.fetch_all(
-                """SELECT id, title, autopilot_status, current_stage,
+                """SELECT id, title, autopilot_status, autopilot_run_epoch, current_stage,
                           current_act, current_chapter_in_act, current_beat_index,
                           current_auto_chapters, target_chapters, target_words_per_chapter,
-                          consecutive_error_count, last_chapter_tension, auto_approve_mode
+                          consecutive_error_count, last_chapter_tension, auto_approve_mode, last_audit_issues,
+                          last_audit_chapter_number, last_audit_at, last_audit_similarity, last_audit_drift_alert,
+                          last_audit_narrative_ok, last_audit_vector_stored, last_audit_foreshadow_stored,
+                          last_audit_triples_extracted
                    FROM novels"""
             )
 
@@ -177,10 +206,13 @@ class StateBootstrap:
             db = get_database()
             # needs_review 是计算字段，不存储在数据库中
             row = db.fetch_one(
-                """SELECT id, title, autopilot_status, current_stage,
+                """SELECT id, title, autopilot_status, autopilot_run_epoch, current_stage,
                           current_act, current_chapter_in_act, current_beat_index,
                           current_auto_chapters, target_chapters, target_words_per_chapter,
-                          consecutive_error_count, last_chapter_tension, auto_approve_mode
+                          consecutive_error_count, last_chapter_tension, auto_approve_mode, last_audit_issues,
+                          last_audit_chapter_number, last_audit_at, last_audit_similarity, last_audit_drift_alert,
+                          last_audit_narrative_ok, last_audit_vector_stored, last_audit_foreshadow_stored,
+                          last_audit_triples_extracted
                    FROM novels WHERE id = ?""",
                 (novel_id,),
             )
@@ -200,6 +232,7 @@ class StateBootstrap:
     def _load_novel_state(self, novel: Dict[str, Any]) -> None:
         """加载小说状态到共享内存"""
         macro_structure_ready = self._macro_structure_ready(novel["id"])
+        narrative_reason = persisted_narrative_review_reason(novel)
         state = NovelState(
             novel_id=novel["id"],
             title=novel.get("title", ""),
@@ -215,15 +248,17 @@ class StateBootstrap:
             last_chapter_tension=novel.get("last_chapter_tension", 0),
             auto_approve_mode=novel.get("auto_approve_mode", False),
             needs_review=novel.get("needs_review", False),
+            autopilot_pause_reason=narrative_reason,
+            autopilot_run_epoch=novel.get("autopilot_run_epoch") or 0,
         )
 
-        self._shared.set_novel_state(novel["id"], state)
-        extra = {"macro_structure_ready": macro_structure_ready}
-        if macro_structure_ready and novel.get("current_stage") in ("paused_for_review", "reviewing"):
+        extra = {"macro_structure_ready": macro_structure_ready, "narrative_review_reason": narrative_reason}
+        if not narrative_reason and macro_structure_ready and novel.get("current_stage") in ("paused_for_review", "reviewing"):
             extra["writing_substep"] = "macro_planning"
             extra["writing_substep_label"] = "宏观规划 · 结构已生成"
-        if not self._shared.merge_raw_state(novel["id"], **extra):
-            logger.debug(f"写入宏观结构运行态失败（可忽略）: {novel['id']}")
+        if audit := audit_snapshot(novel):
+            extra["last_chapter_audit"] = audit
+        self._shared.set_novel_state(novel["id"], state, **extra)
 
     def _macro_structure_ready(self, novel_id: str) -> bool:
         """从结构表推导宏观结构是否可审阅；仅 bootstrap/加载时访问 DB。"""
@@ -290,6 +325,31 @@ class StateBootstrap:
             if row:
                 payload = json.loads(row["payload"])
                 entries = payload.get("subtext_entries", [])
+                self._shared.set_foreshadows(novel_id, entries)
+                return entries
+
+            rows = db.fetch_all(
+                """SELECT id, description, planted_chapter, due_chapter,
+                          resolved_chapter, status, importance, subtext_type
+                   FROM foreshadows
+                   WHERE novel_id = ?
+                   ORDER BY planted_chapter, importance DESC, id""",
+                (novel_id,),
+            )
+            entries = [
+                {
+                    "id": r["id"],
+                    "description": r["description"],
+                    "planted_chapter": r["planted_chapter"],
+                    "due_chapter": r["due_chapter"],
+                    "resolved_chapter": r["resolved_chapter"],
+                    "status": r["status"],
+                    "importance": r["importance"],
+                    "subtext_type": r["subtext_type"],
+                }
+                for r in rows
+            ]
+            if entries:
                 self._shared.set_foreshadows(novel_id, entries)
                 return entries
 
@@ -511,7 +571,7 @@ class StateBootstrap:
         必须在 _load_bible / _load_snapshots / _load_chapters 之后调用。
         """
         try:
-            from application.codex.chronicles_service import build_chronicles_rows
+            from application.codex.chronicles_service import build_chronicles_rows, timeline_notes_from_bible
 
             bible = self._shared.get_bible(novel_id) or {}
             snapshots_raw = self._shared.get_snapshots(novel_id) or []
@@ -523,22 +583,7 @@ class StateBootstrap:
                 if c.id and c.number:
                     id_to_number[c.id] = c.number
 
-            # 提取 Bible timeline_notes
-            timeline_notes = bible.get("timeline_notes", []) if isinstance(bible, dict) else []
-
-            # 将 timeline_notes 转为 build_chronicles_rows 所需的元组格式
-            note_tuples = []
-            for n in timeline_notes:
-                if isinstance(n, dict):
-                    note_tuples.append((
-                        n.get("id", ""),
-                        n.get("time_point", "") or n.get("time", ""),
-                        n.get("event", "") or n.get("title", ""),
-                        n.get("description", ""),
-                    ))
-
-            rows = build_chronicles_rows(note_tuples, snapshots_raw, id_to_number)
-
+            rows = build_chronicles_rows(timeline_notes_from_bible(bible), snapshots_raw, id_to_number)
             self._shared.set_chronicles(novel_id, rows)
             return rows
 
@@ -599,7 +644,7 @@ class StateBootstrap:
                 })
 
             data = {
-                'novel_id': knowledge.novel_id,
+                'novel_id': getattr(knowledge, 'novel_id', novel_id),
                 'version': knowledge.version,
                 'premise_lock': knowledge.premise_lock,
                 'chapters': chapters_out,
@@ -634,6 +679,13 @@ def refresh_narrative_contract_in_shared_state(novel_id: str) -> None:
     try:
         bootstrap = StateBootstrap()
         bootstrap._load_bible(novel_id)
+        bootstrap._load_chapters(novel_id)
+        bootstrap._load_foreshadows(novel_id)
         bootstrap._load_storylines(novel_id)
+        bootstrap._load_plot_arc(novel_id)
+        bootstrap._load_knowledge(novel_id)
+        bootstrap._load_triples(novel_id)
+        bootstrap._load_snapshots(novel_id)
+        bootstrap._load_chronicles(novel_id)
     except Exception as e:
         logger.debug("叙事契约共享状态刷新失败 novel=%s err=%s", novel_id, e)

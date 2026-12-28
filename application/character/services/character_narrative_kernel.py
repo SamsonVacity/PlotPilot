@@ -4,8 +4,7 @@ import json
 import logging
 import re
 import uuid
-from dataclasses import asdict
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 from application.character.dtos.character_narrative import (
     CastSlot,
@@ -18,7 +17,6 @@ from application.character.dtos.character_narrative import (
 from domain.bible.triple import SourceType, Triple
 from domain.character.value_objects.character_id import CharacterId
 from domain.novel.value_objects.character_state import CharacterState, EmotionalArcNode
-from domain.structure.chapter_element import ElementType
 from application.world.services.narrative_lexicon import get_narrative_lexicon
 
 logger = logging.getLogger(__name__)
@@ -212,13 +210,15 @@ class CharacterNarrativeKernel:
         *,
         plan: Optional[ChapterCastPlan] = None,
     ) -> CharacterContextLocks:
-        plan = plan or ChapterCastPlan(
-            novel_id=novel_id,
-            chapter_number=chapter_number,
-            slots=self.get_cast_slots(novel_id, chapter_number),
-        )
+        if plan is None:
+            slots = self.get_cast_slots(novel_id, chapter_number)
+            plan = (
+                ChapterCastPlan(novel_id=novel_id, chapter_number=chapter_number, slots=slots)
+                if slots else self.plan_cast(novel_id, chapter_number)
+            )
+        # An empty result is a valid plan for a new book. Never schedule it again.
         if not plan.slots:
-            plan = self.plan_cast(novel_id, chapter_number)
+            return CharacterContextLocks()
 
         bible = self._get_bible(novel_id)
         by_id = {self._char_id(c): c for c in (getattr(bible, "characters", []) or [])}

@@ -11,13 +11,16 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
 from domain.ai.services.llm_service import GenerationConfig, LLMService
-from infrastructure.ai.llm_environment import ARK_DEFAULT_BASE_URL, LLMEnvironmentSettings
+from infrastructure.ai.llm_environment import (
+    ARK_DEFAULT_BASE_URL, ATLAS_CLOUD_DEFAULT_BASE_URL, ATLAS_CLOUD_DEFAULT_MODEL, LLMEnvironmentSettings,
+)
 from infrastructure.ai.url_utils import (
     OpenAIAPI,
     openai_api_for,
     normalize_anthropic_base_url,
     normalize_gemini_base_url,
     normalize_openai_base_url,
+    is_local_openai_endpoint,
 )
 from infrastructure.persistence.database.connection import get_database
 from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
@@ -94,6 +97,7 @@ class LLMProfile(BaseModel):
     protocol: LLMProtocol = 'openai'
     base_url: str = ''
     api_key: str = ''
+    clear_api_key: bool = Field(default=False, exclude=True)
     model: str = ''
     temperature: float = 0.7
     max_tokens: int = DEFAULT_PROFILE_MAX_TOKENS
@@ -253,6 +257,15 @@ class LLMControlService:
                 console_url=cdzl_console_url(),
             ),
             LLMPreset(
+                key='lm-studio',
+                label='LM Studio · 本机',
+                protocol='openai',
+                default_base_url='http://127.0.0.1:1234/v1',
+                default_model='',
+                description='启动本机服务后选择已加载的模型。未开启认证时可留空密钥。',
+                tags=['local', 'openai-compatible'],
+            ),
+            LLMPreset(
                 key='openai-official',
                 label='OpenAI 官方',
                 protocol='openai',
@@ -260,6 +273,51 @@ class LLMControlService:
                 default_model='',
                 description='官方接口默认使用 Responses，也可手动选择 Chat Completions。',
                 tags=['official'],
+            ),
+            LLMPreset(
+                key='minimax-openai',
+                label='MiniMax（OpenAI 兼容）',
+                protocol='openai',
+                default_base_url='https://api.minimax.cn/v1',
+                default_model='',
+                description='MiniMax 官方 OpenAI-compatible 接口；模型名以官方文档为准（MiniMax-M3 / M2 系列）。',
+                tags=['domestic', 'preset'],
+            ),
+            LLMPreset(
+                key='minimax-anthropic-cn',
+                label='MiniMax（Claude 兼容 · .cn）',
+                protocol='anthropic',
+                default_base_url='https://api.minimax.cn/anthropic',
+                default_model='',
+                description='MiniMax Anthropic-compatible 接口；模型名以官方文档为准（MiniMax-M3 / M2 系列）。',
+                tags=['domestic', 'preset'],
+            ),
+            LLMPreset(
+                key='xiaomi-mimo',
+                label='Xiaomi MiMo',
+                protocol='openai',
+                default_base_url='https://api.xiaomimimo.com/v1',
+                default_model='',
+                description='小米 MiMo OpenAI-compatible 接口；模型名以官方文档为准（mimo-v2.6 系列）。',
+                tags=['domestic', 'preset'],
+            ),
+            LLMPreset(
+                key='minimax-anthropic',
+                label='MiniMax（Claude 兼容 · .com）',
+                protocol='anthropic',
+                default_base_url='https://api.minimaxi.com/anthropic',
+                default_model='MiniMax-M2.7',
+                description='支持自定义模型 ID，使用 Bearer 认证。',
+                tags=['domestic', 'preset'],
+            ),
+            LLMPreset(
+                key='atlascloud',
+                label='Atlas Cloud',
+                protocol='openai',
+                default_base_url=ATLAS_CLOUD_DEFAULT_BASE_URL,
+                default_model=ATLAS_CLOUD_DEFAULT_MODEL,
+                description='Atlas Cloud OpenAI-compatible 接口，支持统一访问多种文本模型。',
+                tags=['cloud', 'openai-compatible', 'preset'],
             ),
             LLMPreset(
                 key='claude-official',
@@ -405,6 +463,21 @@ class LLMControlService:
 
         # 设置需要写后立即可读。一次事务内替换所有档案，失败时保留原配置。
         with sqlite_writes_bypass_queue(), db.transaction() as conn:
+            # A blank field from a partial editor is not a request to revoke a key.
+            # Retain it only for the very same profile, protocol and resolved endpoint.
+            stored = {row["id"]: row for row in conn.execute(
+                "SELECT id, protocol, base_url, preset_key, api_key FROM llm_profiles"
+            )}
+            for profile in sanitized.profiles:
+                old = stored.get(profile.id)
+                if profile.clear_api_key:
+                    profile.api_key = ""
+                    profile.clear_api_key = False
+                elif old and not profile.api_key and old["protocol"] == profile.protocol:
+                    previous = LLMProfile(id=profile.id, name=profile.name, protocol=old["protocol"],
+                                          base_url=old["base_url"] or "", preset_key=old["preset_key"] or "")
+                    if self.resolve_profile(previous).base_url == self.resolve_profile(profile).base_url:
+                        profile.api_key = old["api_key"] or ""
             conn.execute("DELETE FROM llm_profiles")
             for key, value in (
                 ('active_profile_id', sanitized.active_profile_id or ''),
@@ -473,12 +546,15 @@ class LLMControlService:
     def resolve_profile(self, profile: LLMProfile) -> LLMProfile:
         profile = self._normalize_profile(profile)
         preset = self.get_preset_map().get(profile.preset_key)
-        if preset is None or preset.protocol != profile.protocol:
-            return profile
-        return profile.model_copy(update={
-            'base_url': profile.base_url or preset.default_base_url,
-            'model': profile.model or preset.default_model,
-        })
+        if preset and preset.protocol == profile.protocol:
+            profile = profile.model_copy(update={
+                'base_url': profile.base_url or preset.default_base_url,
+                'model': profile.model or preset.default_model,
+            })
+        if profile.protocol == 'openai' and not profile.api_key and is_local_openai_endpoint(profile.base_url):
+            # SDK requires a nonempty token. Never persist it or reuse a cloud key.
+            return profile.model_copy(update={'api_key': 'lm-studio'})
+        return profile
 
     @staticmethod
     def effective_api_id(profile: LLMProfile) -> str:
@@ -720,7 +796,39 @@ class LLMControlService:
         gemini_key = env.gemini_api_key
         ark_key = env.ark_api_key
 
-        if anthropic_key and (env.provider == 'anthropic' or not env.provider):
+        atlascloud_key = env.atlascloud_api_key
+
+        if env.minimax_api_key and (
+            env.provider == 'minimax' or (
+                not env.provider and not any((anthropic_key, openai_key, gemini_key, ark_key, atlascloud_key))
+            )
+        ):
+            preset = self.get_preset_map()['minimax-anthropic']
+            profiles[1] = profiles[1].model_copy(update={
+                'name': 'MiniMax / Anthropic',
+                'preset_key': preset.key,
+                'api_key': env.minimax_api_key,
+                'base_url': env.minimax_base_url or preset.default_base_url,
+                'model': env.minimax_model or preset.default_model,
+                'temperature': 1.0,
+            })
+            active_profile_id = profiles[1].id
+        elif atlascloud_key and (
+            env.provider == 'atlascloud'
+            or (
+                not env.provider
+                and not any((anthropic_key, openai_key, gemini_key, ark_key))
+            )
+        ):
+            profiles[0] = profiles[0].model_copy(update={
+                'name': 'Atlas Cloud',
+                'preset_key': 'atlascloud',
+                'api_key': atlascloud_key,
+                'base_url': env.atlascloud_base_url_or_default,
+                'model': env.atlascloud_model_or_default,
+            })
+            active_profile_id = profiles[0].id
+        elif anthropic_key and (env.provider == 'anthropic' or not env.provider):
             profiles[1] = profiles[1].model_copy(update={
                 'api_key': anthropic_key,
                 'base_url': env.anthropic_base_url or profiles[1].base_url,

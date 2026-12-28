@@ -4,7 +4,7 @@ import pytest
 
 from application.ai.llm_control_service import LLMControlConfig, LLMControlService, LLMProfile
 from domain.ai.services.llm_service import DEFAULT_MAX_OUTPUT_TOKENS
-from infrastructure.ai.llm_environment import ARK_DEFAULT_BASE_URL
+from infrastructure.ai.llm_environment import ARK_DEFAULT_BASE_URL, ATLAS_CLOUD_DEFAULT_BASE_URL, ATLAS_CLOUD_DEFAULT_MODEL
 
 
 LLM_ENV_NAMES = (
@@ -19,6 +19,12 @@ LLM_ENV_NAMES = (
     "GEMINI_API_KEY",
     "GEMINI_BASE_URL",
     "GEMINI_MODEL",
+    "ATLASCLOUD_API_KEY",
+    "ATLASCLOUD_BASE_URL",
+    "ATLASCLOUD_MODEL",
+    "MINIMAX_API_KEY",
+    "MINIMAX_BASE_URL",
+    "MINIMAX_MODEL",
     "ARK_API_KEY",
     "ARK_BASE_URL",
     "ARK_MODEL",
@@ -222,3 +228,89 @@ def test_legacy_profile_is_recognized_and_roundtrips_atomically(tmp_path, monkey
         assert service.get_config() == config
     finally:
         db.close()
+
+
+def test_token_edit_preserves_key_only_for_same_endpoint(tmp_path, monkeypatch):
+    from infrastructure.persistence.database.connection import DatabaseConnection
+
+    db = DatabaseConnection(str(tmp_path / "profiles.db"))
+    service = LLMControlService()
+    monkeypatch.setattr(service, "_db", lambda: db)
+    profile = LLMProfile(id="p", name="model", api_key="one", model="test", base_url="https://example.test/v1")
+    cfg = LLMControlConfig(profiles=[profile], active_profile_id="p")
+    try:
+        service.save_config(cfg)
+        profile.api_key = ""
+        profile.max_tokens = 2048
+        service.save_config(cfg)
+        active = service.get_config().profiles[0]
+        assert (active.max_tokens, active.api_key) == (2048, "one")
+        profile.base_url = "https://another.test/v1"
+        assert not service.save_config(cfg).profiles[0].api_key
+        profile.api_key = "second"
+        assert service.save_config(cfg).profiles[0].api_key == "second"
+        profile.clear_api_key = True
+        assert not service.save_config(cfg).profiles[0].api_key
+        assert not service.get_config().profiles[0].api_key
+    finally:
+        db.close()
+
+
+def test_atlascloud_preset_has_working_defaults():
+    preset = LLMControlService().get_preset_map()["atlascloud"]
+
+    assert preset.protocol == "openai"
+    assert preset.default_base_url == ATLAS_CLOUD_DEFAULT_BASE_URL
+    assert preset.default_model == ATLAS_CLOUD_DEFAULT_MODEL
+
+
+def test_initial_config_uses_atlascloud_environment(monkeypatch):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("LLM_PROVIDER", "atlascloud")
+    monkeypatch.setenv("ATLASCLOUD_API_KEY", "atlas-key")
+
+    config = LLMControlService()._build_initial_config()
+
+    active = config.profiles[0]
+    assert config.active_profile_id == active.id
+    assert active.name == "Atlas Cloud"
+    assert active.preset_key == "atlascloud"
+    assert active.base_url == ATLAS_CLOUD_DEFAULT_BASE_URL
+    assert active.model == ATLAS_CLOUD_DEFAULT_MODEL
+
+
+def test_atlascloud_key_does_not_change_existing_default_priority(monkeypatch):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("ATLASCLOUD_API_KEY", "atlas-key")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "anthropic-token")
+
+    config = LLMControlService()._build_initial_config()
+
+    assert config.active_profile_id == "claude-official-default"
+    assert config.profiles[1].api_key == "anthropic-token"
+
+
+def test_resolve_atlascloud_profile_uses_chat_completions():
+    resolved = LLMControlService().resolve_profile(
+        LLMProfile(id="atlas", name="Atlas Cloud", preset_key="atlascloud")
+    )
+
+    assert resolved.base_url == ATLAS_CLOUD_DEFAULT_BASE_URL
+    assert resolved.model == ATLAS_CLOUD_DEFAULT_MODEL
+    assert LLMControlService.effective_api_id(resolved) == "openai_chat"
+
+
+def test_minimax_explicit_selection_and_preset_routing(monkeypatch):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "primary")
+    monkeypatch.setenv("MINIMAX_API_KEY", "alternate")
+    svc = LLMControlService()
+    assert svc._build_initial_config().profiles[0].api_key == "primary"
+    monkeypatch.setenv("LLM_PROVIDER", "minimax")
+    cfg = svc._build_initial_config()
+    assert cfg.active_profile_id == cfg.profiles[1].id
+    assert cfg.profiles[1].model == "MiniMax-M2.7"
+    assert cfg.profiles[1].api_key == "alternate"
+    presets = svc.get_preset_map()
+    assert presets["minimax-openai"].default_base_url == "https://api.minimax.cn/v1"
+    assert presets["xiaomi-mimo"].default_base_url == "https://api.xiaomimimo.com/v1"

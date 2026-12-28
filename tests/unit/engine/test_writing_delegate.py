@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from domain.novel.entities.novel import NovelStage
+from engine.runtime.legacy_writing_delegate import _interrupted_draft
 from engine.runtime.writing_delegate import (
     get_story_pipeline_mode,
     is_story_pipeline_writing_enabled,
@@ -169,7 +170,9 @@ async def test_run_story_pipeline_writing_all_chapters_done_without_full_act_rep
 
 
 @pytest.mark.asyncio
-async def test_run_writing_dispatches_legacy_when_pipeline_disabled():
+async def test_run_writing_dispatches_legacy_when_pipeline_disabled(monkeypatch):
+    session = MagicMock()
+    monkeypatch.setattr("engine.runtime.writing_delegate._prepare_writing_session", AsyncMock(return_value=session))
     host = MagicMock()
     host.use_story_pipeline_for_writing = False
     novel = MagicMock()
@@ -177,4 +180,15 @@ async def test_run_writing_dispatches_legacy_when_pipeline_disabled():
     with patch("engine.runtime.legacy_writing_delegate.run_legacy_writing", new=AsyncMock()) as legacy:
         await run_writing(host, novel)
 
-    legacy.assert_awaited_once_with(host, novel)
+    legacy.assert_awaited_once_with(host, novel, session=session)
+
+
+@pytest.mark.parametrize(("content", "expected"), [
+    ("  他低声说：“走吧。”  ", "他低声说：“走吧。”"),
+    ("天色已晚。她走进小巷！雨还", "天色已晚。她走进小巷！"),
+    ("走！后面的那段还没有写完", "走！后面的那段还没有写完"),
+    ("还没写完", "还没写完"),
+    ("   ", ""),
+])
+def test_interrupted_draft_keeps_complete_sentences_and_short_fragments(content, expected):
+    assert _interrupted_draft(content) == expected

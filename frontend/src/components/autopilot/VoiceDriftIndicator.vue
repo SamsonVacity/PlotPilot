@@ -38,7 +38,6 @@ import { computed, shallowRef, ref, watch } from 'vue'
 import { NVirtualList } from 'naive-ui'
 import { InkNib, Refresh } from '@/components/icons'
 import { monitorApi, type VoiceDriftReport } from '@/api/monitor'
-import { parseServerDate } from '@/utils/time'
 
 const props = defineProps<{ novelId: string; refreshKey: number }>()
 const report = shallowRef<VoiceDriftReport | null>(null)

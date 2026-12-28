@@ -2,6 +2,7 @@
 from typing import List, Optional
 
 import httpx
+from infrastructure.ai.url_utils import is_local_openai_endpoint, normalize_openai_base_url
 from openai import AsyncOpenAI
 from domain.ai.services.embedding_service import EmbeddingService
 from infrastructure.ai.embedding_environment import EmbeddingEnvironmentSettings
@@ -28,11 +29,22 @@ class OpenAIEmbeddingService(EmbeddingService):
             ValueError: 如果 API Key 或模型 ID 未设置
         """
         env = EmbeddingEnvironmentSettings.from_env()
-        _api_key = api_key or env.api_key_with_openai_fallback
+        _base_url = normalize_openai_base_url(base_url or env.base_url)
+        _api_key = (api_key or "").strip()
         if not _api_key:
-            raise ValueError("EMBEDDING_API_KEY or OPENAI_API_KEY environment variable is required")
-
-        _base_url = base_url or env.base_url or None
+            if is_local_openai_endpoint(_base_url):
+                _api_key = "lm-studio"
+            elif _base_url == normalize_openai_base_url(env.base_url):
+                _api_key = env.api_key if _base_url else env.api_key_with_openai_fallback
+        if not _api_key:
+            if not _base_url:
+                raise ValueError("EMBEDDING_API_KEY or OPENAI_API_KEY environment variable is required")
+            raise ValueError("请填写嵌入网关的 API Key")
+        resolved = (model or env.model or "").strip()
+        if not resolved:
+            raise ValueError(
+                "未配置嵌入模型 ID：请在数据库 embedding 设置中填写 model，或设置环境变量 EMBEDDING_MODEL。"
+            )
         self._http_client = httpx.AsyncClient(
             timeout=build_httpx_timeout(env.http_timeout_settings),
             trust_env=False,
@@ -40,13 +52,9 @@ class OpenAIEmbeddingService(EmbeddingService):
         self.client = AsyncOpenAI(
             api_key=_api_key,
             base_url=_base_url,
+            max_retries=0,
             http_client=self._http_client,
         )
-        resolved = (model or env.model or "").strip()
-        if not resolved:
-            raise ValueError(
-                "未配置嵌入模型 ID：请在数据库 embedding 设置中填写 model，或设置环境变量 EMBEDDING_MODEL。"
-            )
         self.model = resolved
         self._dimension: int = 0
 
@@ -69,11 +77,32 @@ class OpenAIEmbeddingService(EmbeddingService):
     def get_dimension(self) -> int:
         return self._dimension
 
+    async def _vectors(self, value: str | List[str]) -> List[List[float]]:
+        response = await self.client.embeddings.create(
+            model=self.model, input=value, encoding_format="float",
+        )
+        count = 1 if isinstance(value, str) else len(value)
+        if len(response.data) != count:
+            raise ValueError("嵌入服务返回的向量数量与输入不符")
+        # Some compatible gateways return batches out of order.
+        vectors = [None] * count
+        for position, item in enumerate(response.data):
+            index = getattr(item, "index", None)
+            if not isinstance(index, int):
+                index = position
+            if not 0 <= index < count or vectors[index] is not None:
+                raise ValueError("嵌入服务返回了无效或重复的向量序号")
+            vectors[index] = item.embedding
+        dimension = self._dimension or len(vectors[0])
+        if not dimension or any(len(v) != dimension for v in vectors):
+            raise ValueError("嵌入向量为空或维度不一致，请检查模型与索引")
+        self._dimension = dimension
+        return vectors
+
     async def _probe_dimension(self) -> None:
         if self._dimension > 0:
             return
-        response = await self.client.embeddings.create(model=self.model, input="dim_probe")
-        self._dimension = len(response.data[0].embedding)
+        await self._vectors("dim_probe")
 
     async def embed(self, text: str) -> List[float]:
         """生成单个文本的嵌入向量
@@ -92,14 +121,7 @@ class OpenAIEmbeddingService(EmbeddingService):
             raise ValueError("Text cannot be empty")
 
         try:
-            response = await self.client.embeddings.create(
-                model=self.model,
-                input=text
-            )
-            vec = response.data[0].embedding
-            if self._dimension == 0:
-                self._dimension = len(vec)
-            return vec
+            return (await self._vectors(text))[0]
         except Exception as e:
             raise RuntimeError(f"Failed to generate embedding: {str(e)}") from e
 
@@ -123,13 +145,6 @@ class OpenAIEmbeddingService(EmbeddingService):
             raise ValueError("All texts must be non-empty")
 
         try:
-            response = await self.client.embeddings.create(
-                model=self.model,
-                input=texts
-            )
-            result = [item.embedding for item in response.data]
-            if self._dimension == 0 and result:
-                self._dimension = len(result[0])
-            return result
+            return await self._vectors(texts)
         except Exception as e:
             raise RuntimeError(f"Failed to generate embeddings: {str(e)}") from e

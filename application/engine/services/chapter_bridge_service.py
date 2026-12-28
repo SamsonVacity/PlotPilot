@@ -19,7 +19,7 @@
 
   3. 衔接度自检（check_continuity）：
      章节生成后，用轻量 LLM 检查首段与前章桥段的衔接度，
-     低于阈值则自动修整首段（最多 2 轮）。
+     默认只告警；调用方显式配置自动修整阈值后才改写首段。
 
 性能设计：
   - 桥段提取：复用 narrative_sync 的 LLM 调用，零额外开销
@@ -32,11 +32,11 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from domain.ai.services.llm_service import LLMService, GenerationConfig
+from domain.ai.services.llm_service import LLMService
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +46,7 @@ from infrastructure.ai.prompt_keys import (
     CHAPTER_BRIDGE_CHECK as _BRIDGE_CHECK_NODE_KEY,
     CHAPTER_BRIDGE_FIX as _BRIDGE_FIX_NODE_KEY,
 )
-from infrastructure.ai.prompt_utils import PromptTemplateUnavailable, render_required_prompt
+from infrastructure.ai.prompt_utils import PromptTemplateUnavailable
 
 @dataclass(frozen=True)
 class ChapterContinuityPolicy:
@@ -57,7 +57,8 @@ class ChapterContinuityPolicy:
     """
 
     warn_threshold: float = 0.6
-    auto_fix_threshold: float = 0.4
+    # 默认仅告警，避免无人工确认时静默改写正文；调用方可用正阈值显式开启。
+    auto_fix_threshold: float = 0.0
     max_fix_rounds: int = 2
     min_fix_chars: int = 50
     min_rewrite_length_ratio: float = 0.8
@@ -67,7 +68,7 @@ class ChapterContinuityPolicy:
         return score < self.warn_threshold
 
     def should_auto_fix(self, score: float) -> bool:
-        return score < self.auto_fix_threshold
+        return self.auto_fix_threshold > 0 and score < self.auto_fix_threshold
 
     def validate_rewrite(self, original: str, rewritten: str) -> Tuple[bool, str]:
         """Check whether an automated opening rewrite is safe to apply.
@@ -547,7 +548,6 @@ class ChapterBridgeService:
         rest = stripped[actual_cut:]
 
         issues_text = "；".join(check_result.issues) if check_result.issues else "首段与前章衔接不紧密"
-        fix_hint = check_result.suggested_fix or "加强首段与前章的情绪/场景/悬念呼应"
 
         bridge_parts = []
         if prev_bridge.suspense_hook:

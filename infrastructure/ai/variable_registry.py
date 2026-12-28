@@ -20,9 +20,8 @@ from domain.shared.time_utils import utcnow_iso
 
 import json
 import logging
-import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from infrastructure.ai.prompt_template_engine import (
     VariableSchema,

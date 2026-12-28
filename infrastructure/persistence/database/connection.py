@@ -5,7 +5,7 @@ import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from infrastructure.persistence.database.sqlite_pragmas import (
     apply_standard_pragmas,
@@ -14,6 +14,9 @@ from infrastructure.persistence.database.sqlite_pragmas import (
 from infrastructure.persistence.database.migration_runner import (
     apply_migration_files as run_migration_files,
 )
+
+if TYPE_CHECKING:
+    from infrastructure.persistence.database.connection_pool import SQLiteConnectionPool
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +174,7 @@ def _apply_last_chapter_audit_columns(conn: sqlite3.Connection) -> None:
         "last_audit_chapter_number": (
             "ALTER TABLE novels ADD COLUMN last_audit_chapter_number INTEGER"
         ),
+        "pending_audit_chapter_number": "ALTER TABLE novels ADD COLUMN pending_audit_chapter_number INTEGER",
         "last_audit_similarity": "ALTER TABLE novels ADD COLUMN last_audit_similarity REAL",
         "last_audit_drift_alert": (
             "ALTER TABLE novels ADD COLUMN last_audit_drift_alert INTEGER DEFAULT 0"
@@ -350,31 +354,6 @@ def _apply_migration_files(conn: sqlite3.Connection) -> None:
     run_migration_files(conn, _database_asset_dir() / "migrations")
 
 
-def _apply_migration_files_legacy(conn: sqlite3.Connection) -> None:
-    """旧版迁移逻辑（无跟踪表，每次都尝试执行所有迁移）。"""
-    migrations_dir = _database_asset_dir() / "migrations"
-    if not migrations_dir.is_dir():
-        logger.warning("未找到迁移目录（将仅依赖 schema.sql 与代码内补丁）: %s", migrations_dir)
-        return
-
-    for migration_path in sorted(migrations_dir.glob("*.sql")):
-        migration_file = migration_path.name
-        try:
-            migration_sql = migration_path.read_text(encoding="utf-8")
-            conn.executescript(migration_sql)
-            conn.commit()
-            logger.info("Applied migration: %s", migration_file)
-        except sqlite3.OperationalError as e:
-            if "already exists" in str(e) or "duplicate column" in str(e):
-                logger.debug("Migration %s already applied: %s", migration_file, e)
-            else:
-                logger.warning("Migration %s failed: %s", migration_file, e)
-        except OSError as e:
-            logger.warning("Failed to read migration %s: %s", migration_file, e)
-        except Exception as e:
-            logger.warning("Failed to apply migration %s: %s", migration_file, e)
-
-
 def _apply_bible_props_is_key_migration(conn: sqlite3.Connection) -> None:
     """为 bible_props 表补齐 is_key 列（用户标记本章关键道具）"""
     cur = conn.execute("PRAGMA table_info(bible_props)")
@@ -442,7 +421,7 @@ class DatabaseConnection:
     - 应用关闭时 close_all() 清理所有线程连接
     """
 
-    # WAL checkpoint 阈值：每 N 次写操作触发一次 PRAGMA wal_checkpoint(TRUNCATE)
+    # WAL checkpoint 阈值：每 N 次写操作尝试非阻塞 checkpoint
     _WAL_CHECKPOINT_INTERVAL = 20
 
     def __init__(self, db_path: str):
@@ -666,7 +645,7 @@ class DatabaseConnection:
         logger.info("All database connections closed (%d, skip_checkpoint=%s)", len(connections), skip_checkpoint)
 
     def _maybe_checkpoint(self) -> None:
-        """定期 WAL checkpoint：每 _WAL_CHECKPOINT_INTERVAL 次写操作触发 TRUNCATE。"""
+        """定期 WAL checkpoint：活跃读事务存在时只推进可回收的页，不阻塞写线程。"""
         with self._write_counter_lock:
             self._write_counter += 1
             if self._write_counter < self._WAL_CHECKPOINT_INTERVAL:
@@ -674,8 +653,8 @@ class DatabaseConnection:
             self._write_counter = 0
         try:
             conn = self.get_connection()
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            logger.debug("WAL checkpoint triggered (interval=%d)", self._WAL_CHECKPOINT_INTERVAL)
+            _, pages, flushed = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            logger.debug("WAL checkpoint pages=%d flushed=%d", pages, flushed)
         except Exception as e:
             logger.debug("WAL checkpoint skipped: %s", e)
 
