@@ -1,37 +1,22 @@
-/**
- * 部分 JSON 增量提取（headless AI Invocation 轮询模式下的流式渲染支撑）。
- *
- * 背景：向导三个阶段（世界观/人物/地图）在 headless 模式走 AI Invocation，
- * 后端每 0.35s 把「生成中」的部分 attempt.content 落库，前端 1.2s 轮询拿到
- * 不断增长的原始 LLM 输出。本模块从这段「未闭合的 JSON 文本」里增量提取：
- * - 世界观：style 字符串（含未闭合尾巴→打字机效果）+ 各维度已完成字段
- * - 人物/地点数组：已闭合的完整对象（出一个渲染一个）
- *
- * 语义与后端 infrastructure/json_stream/incremental_extractor.py +
- * worldbuilding_stream_parser.py 保持一致（前端消费侧移植）。
- */
+import { getDimensionFieldOrder } from '@/domain/worldbuilding/contract'
+import { WB_DIMS } from '@/onboarding/bibleSetupModel'
 
-/** 维度 → 契约字段键（用于判定「维度已完整」与字段归一化过滤） */
-const WB_FIELD_KEYS: Record<string, string[]> = {
-  core_rules: ['power_system', 'physics_rules', 'magic_tech'],
-  geography: ['terrain', 'climate', 'resources', 'ecology'],
-  society: ['politics', 'economy', 'class_system'],
-  culture: ['history', 'religion', 'taboos'],
-  daily_life: ['food_clothing', 'language_slang', 'entertainment'],
-}
-
-const WB_DIM_ORDER = ['core_rules', 'geography', 'society', 'culture', 'daily_life']
+/** Preview unclosed JSON strings without admitting unverified data into saved records. */
+const WB_FIELD_KEYS = Object.fromEntries(WB_DIMS.map(key => [key, getDimensionFieldOrder(key)]))
 
 export interface WorldbuildingPartial {
   /** 文风公约（可含未闭合尾巴，用于打字机效果）；空串表示尚未出现 */
   style: string
   /** style 是否已完整闭合 */
   styleComplete: boolean
-  /** 维度 → 已完成的规范字段（不含未闭合字段值） */
+  writingDimension?: string
+  /** 仅包含契约字段，最后一项可为尚未闭合的预览。 */
   dims: Record<string, Record<string, string>>
 }
 
 function unescapeJsonString(s: string): string {
+  if (!s.includes('\\')) return s
+  try { return JSON.parse('"' + s + '"') } catch { /* incomplete escape at chunk boundary */ }
   return s.replace(/\\\\/g, '\\').replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"')
 }
 
@@ -83,8 +68,8 @@ function tryParseJsonObject(buf: string, braceStart: number, braceEnd: number): 
   return null
 }
 
-/** 从未闭合的对象片段里提取已完成的 `"key": "value"` 字符串对 */
-function extractCompleteStringFields(objectBody: string, allowedKeys: string[] | null): Record<string, string> {
+/** 从未闭合的对象片段里提取可预览的 `"key": "value"` 字符串对 */
+function extractPreviewFields(objectBody: string, allowedKeys: string[] | null): Record<string, string> {
   const out: Record<string, string> = {}
   const re = /"([\w]+)"\s*:\s*"((?:[^"\\]|\\.)*)"/g
   let m: RegExpExecArray | null
@@ -92,6 +77,10 @@ function extractCompleteStringFields(objectBody: string, allowedKeys: string[] |
     const key = m[1]
     if (allowedKeys && !allowedKeys.includes(key)) continue
     out[key] = unescapeJsonString(m[2])
+  }
+  const tail = objectBody.match(/"(\w+)"\s*:\s*"((?:[^"\\]|\\.)*)$/)
+  if (tail && (!allowedKeys || allowedKeys.includes(tail[1])) && tail[2]) {
+    out[tail[1]] = unescapeJsonString(tail[2])
   }
   return out
 }
@@ -129,7 +118,7 @@ export function extractWorldbuildingPartial(raw: string): WorldbuildingPartial {
   const wrapper = findKeyObjectBraceStart(buf, 'worldbuilding')
   const body = wrapper >= 0 ? buf.slice(wrapper + 1) : buf
 
-  for (const dimKey of WB_DIM_ORDER) {
+  for (const dimKey of WB_DIMS) {
     const fieldKeys = WB_FIELD_KEYS[dimKey]
     const brace = findKeyObjectBraceStart(body, dimKey)
     if (brace < 0) continue
@@ -145,8 +134,12 @@ export function extractWorldbuildingPartial(raw: string): WorldbuildingPartial {
         continue
       }
     }
-    // 未闭合：提取已完成的字符串字段（出一个渲染一个）
-    const partial = extractCompleteStringFields(body.slice(brace + 1), fieldKeys)
+    // 未闭合：提取可预览的字符串字段（出一个渲染一个）
+    const partial = extractPreviewFields(body.slice(brace + 1), fieldKeys)
+    const tail = body.slice(brace + 1).match(/"(\w+)"\s*:\s*"((?:[^"\\]|\\.)*)$/)
+    if (tail && fieldKeys.includes(tail[1])) {
+      result.writingDimension = dimKey
+    }
     if (Object.keys(partial).length) result.dims[dimKey] = partial
   }
   return result
@@ -160,31 +153,43 @@ export function worldbuildingDimComplete(dimKey: string, fields: Record<string, 
 }
 
 /**
- * 从（可能是部分的）LLM 输出中提取数组里已闭合的完整对象。
+ * 从可能尚未闭合的数组中提取预览，允许先收到背景、再收到姓名。
  * 适用于 `"characters": [...]` / `"locations": [...]` 的逐个呈现。
  */
 export function extractArrayObjectsPartial(
   raw: string,
   arrayKey: 'characters' | 'locations',
+  cache?: ArrayCursor,
 ): Array<Record<string, unknown>> {
-  let buf = raw.trim()
+  let buf = raw.trimStart()
   if (!buf) return []
   const fenced = buf.match(/```(?:json)?\s*([\s\S]*?)(?:```|$)/i)
   if (fenced?.[1]) buf = fenced[1].trim()
 
-  const bracket = findKeyArrayBracketStart(buf, arrayKey)
+  const bracket = buf.startsWith('[') ? 0 : findKeyArrayBracketStart(buf, arrayKey)
   if (bracket < 0) return []
 
-  const items: Array<Record<string, unknown>> = []
-  let i = bracket + 1
+  const resume = cache && cache.offset > bracket && buf.startsWith(cache.prefix)
+  const items = resume ? cache.items.slice() : []
+  let i = resume ? cache.offset : bracket + 1
   const len = buf.length
   while (i < len) {
     const ch = buf[i]
     if (ch === '{') {
       const end = scanBalancedBraceEnd(buf, i)
-      if (end < 0) break // 当前对象未闭合，后面的都不可用
+      if (end < 0) {
+        // Only read fields on the item itself. A nested relationship can also have a name.
+        const current = readOpenItem(buf, i + 1)
+        if (Object.keys(current).length) items.push(current)
+        break
+      }
       const obj = tryParseJsonObject(buf, i, end)
       if (obj && typeof obj.name !== 'undefined') items.push(obj)
+      if (cache) {
+        cache.offset = end
+        cache.prefix = buf.slice(0, end)
+        cache.items = items.slice()
+      }
       i = end
       continue
     }
@@ -203,4 +208,60 @@ export function extractArrayObjectsPartial(
     i++
   }
   return items
+}
+
+/** Hide serialized model output and expose only readable outline fields, in arrival order. */
+export function outlinePreview(raw: string, labels: Record<string, string>): string {
+  const text = raw.trim().replace(/^\x60{3}(?:json)?\s*/i, '')
+  if (!text.startsWith('{') && !text.startsWith('[')) return text
+  const parts: string[] = []
+  for (const match of text.matchAll(/"(\w+)"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/g)) {
+    const [, key, value] = match
+    if (!value) continue
+    if (key === 'label') parts.push(unescapeJsonString(value))
+    else if (Object.hasOwn(labels, key)) parts.push(labels[key] + ' · ' + unescapeJsonString(value))
+  }
+  return parts.join('\n')
+}
+
+interface ArrayCursor {
+  offset: number
+  prefix: string
+  items: Record<string, unknown>[]
+}
+
+/** Reuse completed records across frames. A new attempt may replace the prefix. */
+export function arrayPreviewReader(key: 'characters' | 'locations') {
+  const cursor: ArrayCursor = { offset: 0, prefix: '', items: [] }
+  return (content: string) => extractArrayObjectsPartial(content, key, cursor)
+}
+
+const previewKeys = new Set([
+  'name', 'role', 'type', 'location_type', 'description', 'appearance', 'personality',
+  'background', 'core_motivation', 'inner_lack', 'core_belief', 'mental_state', 'mental_state_reason',
+  'public_profile', 'hidden_profile', 'verbal_tic', 'idle_behavior', 'age', 'gender', 'want', 'flaw', 'need', 'ghost',
+])
+
+function readOpenItem(buf: string, offset: number) {
+  const row: Record<string, string> = {}
+  let depth = 0
+  let key = ''
+  for (let i = offset; i < buf.length; i++) {
+    const ch = buf[i]
+    if (ch === '{' || ch === '[') depth++
+    else if (ch === '}' || ch === ']') depth--
+    else if (ch === ',' && !depth) key = ''
+    else if (ch === '"') {
+      const start = ++i
+      while (i < buf.length && buf[i] !== '"') {
+        if (buf[i] === '\\') i++
+        i++
+      }
+      if (depth) continue
+      const value = buf.slice(start, i)
+      if (!key) key = value
+      else if (previewKeys.has(key) && value) row[key] = unescapeJsonString(value)
+    }
+  }
+  return row
 }

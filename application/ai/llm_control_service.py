@@ -108,6 +108,7 @@ class LLMProfile(BaseModel):
     notes: str = ''
     use_legacy_chat_completions: bool = False
     api_id: OpenAIAPI = ''
+    thinking_mode: Literal['off', 'auto', 'on'] = 'off'
 
     @field_validator('temperature')
     @classmethod
@@ -208,6 +209,7 @@ class LLMControlService:
             extra_body=json.loads(row.get('extra_body') or '{}'),
             notes=row['notes'] or '',
             use_legacy_chat_completions=bool(row.get('use_legacy_chat_completions', 0)),
+            thinking_mode=row.get('thinking_mode') or 'off',
             api_id=row.get('api_id') or '',
         )
 
@@ -228,6 +230,7 @@ class LLMControlService:
             extra_body=json.dumps(p.extra_body, ensure_ascii=False),
             notes=p.notes,
             use_legacy_chat_completions=int(p.use_legacy_chat_completions),
+            thinking_mode=p.thinking_mode,
             api_id=p.api_id,
         )
 
@@ -263,6 +266,15 @@ class LLMControlService:
                 default_base_url='http://127.0.0.1:1234/v1',
                 default_model='',
                 description='启动本机服务后选择已加载的模型。未开启认证时可留空密钥。',
+                tags=['local', 'openai-compatible'],
+            ),
+            LLMPreset(
+                key='magpie',
+                label='Magpie · 本机网关',
+                protocol='openai',
+                default_base_url='http://127.0.0.1:3425/v1',
+                default_model='',
+                description='本机 Magpie 聚合网关（默认端口 3425），接入一次即可在各任务中分别选用不同模型；未开启网关密钥时可留空。',
                 tags=['local', 'openai-compatible'],
             ),
             LLMPreset(
@@ -492,12 +504,12 @@ class LLMControlService:
                         id, name, preset_key, protocol, base_url, api_key, model,
                         temperature, max_tokens, timeout_seconds,
                         extra_headers, extra_query, extra_body, notes,
-                        use_legacy_chat_completions, api_id, sort_order
+                        use_legacy_chat_completions, api_id, thinking_mode, sort_order
                     ) VALUES (
                         :id, :name, :preset_key, :protocol, :base_url, :api_key, :model,
                         :temperature, :max_tokens, :timeout_seconds,
                         :extra_headers, :extra_query, :extra_body, :notes,
-                        :use_legacy_chat_completions, :api_id, :sort_order
+                        :use_legacy_chat_completions, :api_id, :thinking_mode, :sort_order
                     )
                 """, row)
 
