@@ -116,6 +116,26 @@ class PersistenceQueue:
         self._reply_lock = threading.Lock()
         self._stats = {"queued": 0, "processed": 0, "failed": 0}
         self._settings: PersistentQueueSettings = get_persistent_queue_settings()
+        # 活动计数：qsize() 在消费者 get() 出队后立刻归零，但 handler 可能还在执行，
+        # 单看队列长度会让 wait_until_idle 提前返回。这里用 (in_flight, activity_seq)
+        # 双条件：有命令在飞或序号仍在变化都不算空闲。
+        self._activity_lock = threading.Lock()
+        self._activity_cond = threading.Condition(self._activity_lock)
+        self._in_flight = 0
+        self._activity_seq = 0
+        # 最近失败的命令（有界，供诊断；不再无声吞掉）
+        self._recent_failures: list = []
+
+    def _begin_item(self) -> None:
+        with self._activity_cond:
+            self._in_flight += 1
+            self._activity_seq += 1
+
+    def _end_item(self) -> None:
+        with self._activity_cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            self._activity_seq += 1
+            self._activity_cond.notify_all()
 
     def initialize(self) -> mp.Queue:
         """初始化队列（在主进程调用）"""
@@ -266,6 +286,14 @@ class PersistenceQueue:
         self._stop_event.set()
         if self._consumer_thread:
             self._consumer_thread.join(timeout=self._settings.consumer_stop_timeout_seconds)
+            if self._consumer_thread.is_alive():
+                # 线程还在跑（例如正在等 DB 锁）：绝不能清掉 writer 标记，
+                # 否则它恢复后的写会被当成非 writer 再入队给自己（消费者已停）→ 丢写。
+                logger.warning(
+                    "持久化消费者线程未在 %.1fs 内退出，保留 writer 标记等待其自行结束",
+                    self._settings.consumer_stop_timeout_seconds,
+                )
+                return
         clear_sqlite_writer_thread()
         logger.info("持久化消费者线程已停止")
 
@@ -288,7 +316,11 @@ class PersistenceQueue:
                 except queue.Empty:
                     continue
 
-                self._process_command(item)
+                self._begin_item()
+                try:
+                    self._process_command(item)
+                finally:
+                    self._end_item()
 
             except Exception as e:
                 logger.error(f"持久化消费者异常: {e}", exc_info=True)
@@ -341,6 +373,19 @@ class PersistenceQueue:
                     pass  # Caller already timed out or shut down.
             logger.error(f"处理持久化命令失败: {command_type}, {e}")
             self._stats["failed"] += 1
+            try:
+                self._recent_failures.append(
+                    {
+                        "command_type": command_type,
+                        "error": str(e)[:500],
+                        "timestamp": time.time(),
+                        "payload_preview": str(payload)[:300],
+                    }
+                )
+                if len(self._recent_failures) > 50:
+                    del self._recent_failures[:-50]
+            except Exception:
+                pass
         finally:
             if pipe is not None:
                 pipe.close()
@@ -404,23 +449,34 @@ class PersistenceQueue:
             logger.warning("排空队列超时（%.1fs），可能还有未处理命令", drain_timeout)
 
     def wait_until_idle(self, timeout: float = 5.0) -> bool:
-        """等待持久化队列排空（启动/停止等关键路径：守护进程依赖 DB 读到最新状态）。"""
+        """等待持久化队列排空（启动/停止等关键路径：守护进程依赖 DB 读到最新状态）。
+
+        注意：只看 qsize() 不够 —— 消费者 get() 出队后 handler 可能仍在执行/提交，
+        此时 qsize 已为 0。这里同时要求 in_flight == 0 且 activity_seq 在连续
+        若干次检查中保持不变，才认为真正空闲。
+        """
         if self._queue is None:
             return True
 
         deadline = time.monotonic() + timeout
         stable_empty = 0
+        last_seq = None
         while time.monotonic() < deadline:
             try:
                 pending = self._queue.qsize()
             except Exception:
+                # 部分平台（如 macOS）不支持 mp.Queue.qsize()，退回只看活动序号/in-flight
                 pending = 0
-            if pending <= 0:
+            with self._activity_cond:
+                inflight = self._in_flight
+                seq = self._activity_seq
+            if pending <= 0 and inflight <= 0 and seq == last_seq:
                 stable_empty += 1
                 if stable_empty >= self._settings.legacy_idle_stable_checks:
                     return True
             else:
                 stable_empty = 0
+            last_seq = seq
             time.sleep(self._settings.legacy_idle_wait_sleep_seconds)
 
         try:
